@@ -20,17 +20,17 @@ struct Axis {
     float limit, reset_error;
 };
 constexpr Axis axes[] = {
-    {"TauX","p","q","r",0.015,20,1000}, //inertia initialisation, covariance resetting*I, epsilon
-    {"TauY","q","r","p",0.015,10,1000},
-    {"TauZ","r","p","q",0.031,90,2000}
+    {"TauX","p","q","r",0.015,20,10}, //inertia initialisation, covariance resetting*I, epsilon
+    {"TauY","q","r","p",0.015,10,10},
+    {"TauZ","r","p","q",0.031,90,20}
 };
 
 // Offline replay filter settings in Hz. For pitch the rate inputs are q, r, p.
 constexpr double sample_rate_hz = 400.0;
-constexpr double rate_fc_hz = 1.0;       // Selected axis rate before differentiation
+constexpr double rate_fc_hz = 5.0;       // Selected axis rate before differentiation
 constexpr double other1_fc_hz = 5.0;     // First coupling rate in axes[]
 constexpr double other2_fc_hz = 5.0;     // Second coupling rate in axes[]
-constexpr double torque_fc_hz = 1.0;     // Selected estimated or commanded torque
+constexpr double torque_fc_hz = 5.0;     // Selected estimated or commanded torque
 constexpr double derivative_fc_hz = 40.0; // Smoothing after the finite difference
 constexpr bool valid_cutoff(double fc) { return fc > 0 && fc < sample_rate_hz / 2; }
 static_assert(valid_cutoff(rate_fc_hz) && valid_cutoff(other1_fc_hz) &&
