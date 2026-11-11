@@ -56,6 +56,7 @@ const struct UnitStructure log_Units[] = {
     { 'G', "Gauss" },         // Gauss is not an SI unit, but 1 tesla = 10000 gauss so a simple replacement is not possible here
     { 'h', "degheading" },    // 0.? to 359.?
     { 'i', "A.s" },           // Ampere second
+    { 'I', "1/(kg.m^2)" },    // inverse moment of inertia
     { 'J', "W.s" },           // Joule (Watt second)
     { 'l', "l" },             // litres
     { 'L', "rad/s/s" },       // radians per second per second
@@ -659,6 +660,34 @@ struct PACKED log_VER {
     uint32_t iomcu_cpu_id;
 };
 
+struct PACKED log_HRLS {
+    LOG_PACKET_HEADER;
+    uint64_t time_us;
+    float inverse_ix_hat;
+    float inverse_iy_hat;
+    float inverse_iz_hat;
+    float dphi_hat;
+    float dtheta_hat;
+    float dpsi_hat;
+    float k_ix, k_iy, k_iz;
+};
+
+struct PACKED log_HTRQ {
+    LOG_PACKET_HEADER;
+    uint64_t time_us;
+    float tau_x;
+    float tau_y;
+    float tau_z;
+    float cmd_taux;
+    float cmd_tauy;
+    float cmd_tauz;
+    float p;
+    float q;
+    float r;
+    float pdot;
+    float qdot;
+    float rdot;
+};
 
 // FMT messages define all message formats other than FMT
 // UNIT messages define units which can be referenced by FMTU messages
@@ -1276,6 +1305,12 @@ LOG_STRUCTURE_FROM_AIS \
       "VER",   "QBHBBBBIZHBBII", "TimeUS,BT,BST,Maj,Min,Pat,FWT,GH,FWS,APJ,BU,FV,IMI,ICI", "s-------------", "F-------------", false }, \
     { LOG_MOTBATT_MSG, sizeof(log_MotBatt), \
       "MOTB", "QfffffB",  "TimeUS,LiftMax,BatVolt,ThLimit,ThrAvMx,ThrOut,FailFlags", "s------", "F------" , true }, \
+    { LOG_HRLS_MSG, sizeof(log_HRLS), \
+      "HRLS", "Qfffffffff", "TimeUS,InvIxHat,InvIyHat,InvIzHat,dPhi,dTheta,dPsi,KIx,KIy,KIz", \
+      "sIIILLL???", "F000000000", false }, \
+    { LOG_HTRQ_MSG, sizeof(log_HTRQ), \
+      "HTRQ", "Qffffffffffff", "TimeUS,TauX,TauY,TauZ,cTx,cTy,cTz,p,q,r,pdot,qdot,rdot", \
+      "sttttttEEELLL", "F000000000000", false }, \
     { LOG_SPOL_MSG, sizeof(log_SPOL), \
       "SPOL", "QBB",  "TimeUS,Spl,SplDes", "s--", "F--" , true }
 
@@ -1370,6 +1405,8 @@ enum LogMessages : uint8_t {
     LOG_RCOUT3_MSG,
     LOG_IDS_FROM_FENCE,
     LOG_IDS_FROM_HAL,
+    LOG_HTRQ_MSG,
+    LOG_HRLS_MSG,
 
     _LOG_LAST_MSG_
 };
