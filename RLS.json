@@ -1,0 +1,22 @@
+{
+  "delays_samples": {
+    "rate": 0,
+    "rate_f": 0,
+    "other1": 0,
+    "other1_f": 0,
+    "other2": 0,
+    "other2_f": 0,
+    "tau": 0,
+    "cmd": 0,
+    "torque_f": 0,
+    "derived": 0,
+    "logged": 0
+  },
+  "cutoffs_hz": {
+    "rate": 20.0,
+    "other1": 5.0,
+    "other2": 5.0,
+    "torque_f": 10.0,
+    "derived": 40.0
+  }
+}

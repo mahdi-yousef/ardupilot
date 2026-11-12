@@ -1,0 +1,486 @@
+#!/usr/bin/env python3
+"""Interactive offline RLS replay of ArduPilot DataFlash logs."""
+import json
+from tempfile import NamedTemporaryFile
+import sys
+import subprocess
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, filedialog
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+from pymavlink import mavutil
+from matplotlib.figure import Figure
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+
+WORKER = Path(__file__).resolve().with_name("RLS")
+ROLES = ("rate", "rate_f", "other1", "other1_f", "other2", "other2_f",
+         "tau", "cmd", "torque_f", "derived", "logged")
+FILTERS = ("rate", "other1", "other2", "torque_f", "derived")
+DEFAULT_FC = (5, 5, 5, 5, 40)
+REFERENCE = (0.02296875, 0.02296875, 0.0459375)
+
+
+EST_FIELDS = {
+    "A": "Initial Ahat", "B": "Initial inverse inertia Bhat", "C": "Initial Chat",
+    "epsilon": "Reset error threshold ε", "reset_scale": "Reset P to this × I",
+    "cap": "P diagonal upper limit", "reference": "Reference inertia (kg·m²)",
+}
+P_FIELDS = ("AA","AB","AC","BB","BC","CC")
+
+
+def default_estimator(axis):
+    scale = (20,10,90)[axis]
+    return dict(A=0, B=1/(0.015,0.015,0.031)[axis], C=0, epsilon=(10,10,20)[axis],
+                reset_scale=scale, cap=scale, reference=REFERENCE[axis], enabled=True,
+                AA=scale, AB=0, AC=0, BB=scale, BC=0, CC=scale)
+
+
+def validate_estimator(values):
+    keys = (*EST_FIELDS,*P_FIELDS)
+    if not isinstance(values,dict) or type(values.get("enabled")) is not bool or any(
+            type(values.get(k)) not in (int,float) for k in keys):
+        raise ValueError("Incomplete estimator settings.")
+    if not all(np.isfinite(values[k]) and abs(values[k]) <= np.finfo(np.float32).max for k in keys):
+        raise ValueError("Enter finite estimator values within single-precision range.")
+    if any(values[k]<=0 for k in ("B","reference","reset_scale","cap")) or values["epsilon"]<0:
+        raise ValueError("Use positive inertia and covariance scales, and a nonnegative ε.")
+    aa,ab,ac,bb,bc,cc = (values[k] for k in P_FIELDS)
+    try:
+        np.linalg.cholesky(np.array([[aa,ab,ac],[ab,bb,bc],[ac,bc,cc]],dtype=np.float32))
+    except np.linalg.LinAlgError:
+        raise ValueError("Initial P must be positive definite.")
+
+
+# Key rate styles by physical signal so changing the selected axis preserves its color.
+TRACE_COLORS = {
+    "p": "#0054B4", "p_filt": "#E87900",
+    "q": "#00643A", "q_filt": "#C52233",
+    "r": "#6839A4", "r_filt": "#008897",
+    "tau": "#0054B4", "torque_f": "#E87900",
+    "cmd": "#00643A", "derived": "#C52233", "logged": "#0054B4",
+}
+
+
+def fields(axis):
+    rate, a, b = ("pqr", "qrp", "rpq")[axis]
+    letter = "xyz"[axis]
+    return dict(zip(ROLES, (rate, rate+"_filt", a, a+"_filt", b, b+"_filt",
+                            "Tau"+letter.upper(), "cT"+letter, "filteredTorque",
+                            "derived", rate+"dot")))
+
+
+def load_log(path):
+    rows, online = [], {}
+    names = "TimeUS p q r pdot qdot rdot TauX TauY TauZ cTx cTy cTz".split()
+    log = mavutil.mavlink_connection(str(path))
+    try:
+        while True:
+            msg = log.recv_match(type=["HTRQ", "HRLS"])
+            if msg is None:
+                break
+            if msg.get_type() == "HTRQ":
+                rows.append([getattr(msg, key, np.nan) for key in names])
+            else:
+                online[msg.TimeUS] = [getattr(msg, k, np.nan) for k in
+                                      ("InvIxHat","InvIyHat","InvIzHat","KIx","KIy","KIz")]
+    finally:
+        log.close()
+    if not rows:
+        raise ValueError("No HTRQ samples in this BIN.")
+    data = dict(zip(names, np.asarray(rows).T))
+    data["online"] = np.asarray([online.get(t, (np.nan,)*6) for t in data["TimeUS"]])
+    return data
+
+
+def worker(mode, args, columns, width):
+    samples = np.column_stack(columns).astype(np.float32)
+    result = subprocess.run([str(WORKER), mode, *map(str,args)], input=samples.tobytes(),
+                            stdout=subprocess.PIPE, check=True)
+    return np.frombuffer(result.stdout, np.float32).reshape(len(samples), width).T
+
+
+def replay(data, axis, torque, accel, delay, fc, estimator=None):
+    names = fields(axis)
+    raw = {k: data[names[k]] for k in ("rate","other1","other2","tau","cmd","logged")}
+    inputs = [raw[k] for k in ("rate","other1","other2",torque)]
+    if not all(np.isfinite(v).all() for v in inputs + ([raw["logged"]] if accel=="logged" else [])):
+        raise ValueError("Selected inputs contain missing or nonfinite samples.")
+    filtered = worker("--live-filters", [axis,*fc], inputs, 5)
+    series = dict(raw, **dict(zip(("rate_f","other1_f","other2_f","torque_f","derived"), filtered)))
+    # Fixed filters commute with shifts. Filter the complete log once, then add
+    # parent and child delays and align each branch before estimating.
+    shifts = delay.copy()
+    for child, parent in (("rate_f","rate"),("other1_f","other1"),("other2_f","other2"),
+                          ("torque_f",torque),("derived","rate_f")):
+        shifts[child] += shifts[parent]
+    # The existing replay uses the previous sample of each filtered coupling rate.
+    required = [shifts["other1_f"], shifts["other2_f"], shifts["torque_f"], shifts[accel]]
+    start = max(0,*required)
+    end = len(data["TimeUS"]) + min(0,*required)
+    if start >= end:
+        raise ValueError("Selected delays leave no overlapping RLS inputs.")
+    i = np.arange(start,end)
+
+    def aligned(key, lag=0):
+        j = i - shifts[key] - lag
+        valid = (j>=0) & (j<len(series[key]))
+        values = np.full(len(i), np.nan, dtype=np.float32)
+        values[valid] = series[key][j[valid]]
+        return values
+
+    plot = {k: aligned(k) for k in series}
+    coupling = np.nan_to_num(aligned("other1_f",1))*np.nan_to_num(aligned("other2_f",1))
+    online = data["online"][start:end]
+    est = default_estimator(axis) if estimator is None else estimator
+    validate_estimator(est)
+    args = [axis, est["A"], est["B"], est["C"], est["epsilon"], est["reset_scale"], est["cap"],
+            int(est["enabled"]), *(est[k] for k in P_FIELDS)]
+    inverse, = worker("--live-estimate", args, [coupling, plot["torque_f"],plot[accel],online[:,axis+3]], 1)
+    return (data["TimeUS"][start:end]-data["TimeUS"][0])*1e-6, plot, inverse, online[:,axis]
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("RLS_Live")
+        root.geometry("1380x850")
+        self.pool = ThreadPoolExecutor(max_workers=1)
+        self.version = 0
+        self.data = self.pending = self.job = None
+        self.filename = ""
+        sidebar = ttk.Frame(root, padding=8)
+        sidebar.pack(side="left", fill="y")
+        ttk.Button(sidebar,text="Browse BIN…",command=self.browse).pack(fill="x")
+        self.axis = self.choice(sidebar,"Axis",("Roll (x)","Pitch (y)","Yaw (z)"))
+        self.torque = self.choice(sidebar,"Torque input",("Estimated","Commanded"))
+        self.accel = self.choice(sidebar,"Acceleration input",("Derived","Logged"))
+        tabs = ttk.Notebook(sidebar)
+        tabs.pack(fill="x",pady=8)
+        self.controls = {}
+        for title,keys,defaults,lo,hi in [
+            ("Delay · samples", ROLES, [0]*len(ROLES), -200,200),
+            ("Filter · Hz", FILTERS, DEFAULT_FC, 0.1,199.9)]:
+            page = ttk.Frame(tabs,padding=4)
+            tabs.add(page,text=title)
+            group = "delay" if keys==ROLES else "filter"
+            for row,(k,value) in enumerate(zip(keys,defaults)):
+                label = ttk.Label(page)
+                label.grid(row=row,column=0,sticky="w")
+                var = tk.StringVar(value=str(value))
+                scale = ttk.Scale(page,from_=lo,to=hi,length=95)
+                scale.set(value)
+                scale.grid(row=row,column=1)
+                entry = ttk.Entry(page,textvariable=var,width=8)
+                entry.grid(row=row,column=2)
+                self.controls[group,k] = (label,var,scale)
+                def slide(x,v=var,g=group):
+                    v.set(str(round(float(x))) if g=="delay" else f"{float(x):.1f}")
+                    self.schedule()
+                scale.configure(command=slide)
+                def edit(event,v=var,s=scale,g=group):
+                    try:
+                        val = float(v.get())
+                        if g=="delay" and val.is_integer():
+                            s.configure(from_=min(-200,val),to=max(200,val))
+                        if float(s.cget("from")) <= val <= float(s.cget("to")):
+                            s.set(val)
+                    except ValueError:
+                        pass
+                    self.schedule()
+                entry.bind("<Return>",edit)
+                entry.bind("<FocusOut>",edit)
+        page = ttk.Frame(tabs,padding=5)
+        tabs.add(page,text="Estimator")
+        self.est_vars = []
+        self.est_entries = {}
+        for axis in range(3):
+            self.est_vars.append({k:(tk.BooleanVar(value=v) if k=="enabled" else tk.StringVar(value=str(v)))
+                                  for k,v in default_estimator(axis).items()})
+        def estimator_entry(parent,key,row,col,width):
+            entry = ttk.Entry(parent,width=width)
+            entry.grid(row=row,column=col,sticky="ew",pady=1)
+            entry.bind("<Return>",lambda _: self.schedule())
+            entry.bind("<FocusOut>",lambda _: self.schedule())
+            self.est_entries[key] = entry
+        for row,(key,label) in enumerate(EST_FIELDS.items()):
+            ttk.Label(page,text=label).grid(row=row,column=0,sticky="w")
+            estimator_entry(page,key,row,1,11)
+        self.reset_button = ttk.Checkbutton(page,text="Reset P when error exceeds ε",command=self.schedule)
+        self.reset_button.grid(row=7,columnspan=2,sticky="w")
+        matrix = ttk.LabelFrame(page,text="Initial P · symmetric",padding=4)
+        matrix.grid(row=8,columnspan=2,sticky="ew",pady=5)
+        for i,axis_name in enumerate("ABC",1):
+            ttk.Label(matrix,text=axis_name).grid(row=0,column=i)
+            ttk.Label(matrix,text=axis_name).grid(row=i,column=0)
+            for j in range(i,4):
+                estimator_entry(matrix,axis_name+"ABC"[j-1],i,j,6)
+        presets = ttk.Frame(sidebar)
+        presets.pack(fill="x", pady=4)
+        ttk.Button(presets,text="Save parameters…",command=self.save_parameters).pack(side="left",expand=True,fill="x")
+        ttk.Button(presets,text="Load parameters…",command=self.load_parameters).pack(side="left",expand=True,fill="x")
+        ttk.Label(sidebar,text="Positive delays use earlier samples.\nParent delays carry through each filter.\nPress Enter to apply a typed value.").pack(anchor="w")
+        self.status = tk.StringVar(value="Choose a DataFlash BIN to begin.")
+        ttk.Label(sidebar,textvariable=self.status,wraplength=265).pack(anchor="w",pady=8)
+        panel = ttk.Frame(root)
+        panel.pack(side="left",fill="both",expand=True)
+        self.fig = Figure(figsize=(10,7),constrained_layout=True)
+        self.canvas = FigureCanvasTkAgg(self.fig,master=panel)
+        self.toolbar = NavigationToolbar2Tk(self.canvas,panel)
+        self.panels = None
+        self.canvas.get_tk_widget().pack(fill="both",expand=True)
+        self.keys = {}
+        self.hidden_curves = set()
+        self.canvas.mpl_connect("pick_event",self.toggle)
+        self.labels()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+
+    def close(self):
+        self.pool.shutdown(wait=False,cancel_futures=True)
+        self.root.destroy()
+
+    def choice(self,parent,label,values):
+        row = ttk.Frame(parent)
+        row.pack(fill="x",pady=2)
+        ttk.Label(row,text=label).pack(side="left")
+        box = ttk.Combobox(row,values=values,state="readonly",width=12)
+        box.current(0)
+        box.pack(side="right")
+        box.bind("<<ComboboxSelected>>",lambda _: self.schedule())
+        return box
+
+    def estimator(self,axis):
+        values = {k:(v.get() if k=="enabled" else float(v.get())) for k,v in self.est_vars[axis].items()}
+        validate_estimator(values)
+        return values
+
+    def labels(self):
+        values = self.est_vars[self.axis.current()]
+        for k,entry in self.est_entries.items():
+            entry.configure(textvariable=values[k])
+        self.reset_button.configure(variable=values["enabled"])
+        names = fields(self.axis.current())
+        for (_,key),(label,_,_) in self.controls.items():
+            label.configure(text=names[key])
+
+    def parameters(self):
+        delays = {k:int(self.controls["delay",k][1].get()) for k in ROLES}
+        cutoffs = {k:float(self.controls["filter",k][1].get()) for k in FILTERS}
+        if not all(0 < v < 200 for v in cutoffs.values()):
+            raise ValueError("Cutoffs must be between 0 and 200 Hz.")
+        return delays, cutoffs
+
+    def save_parameters(self):
+        path = filedialog.asksaveasfilename(title="Save replay parameters", defaultextension=".json",
+                                            filetypes=[("RLS parameters","*.json")])
+        if not path:
+            return
+        temp = None
+        try:
+            delays, cutoffs = self.parameters()
+            with NamedTemporaryFile("w", dir=Path(path).parent, delete=False) as out:
+                temp = Path(out.name)
+                json.dump({"delays_samples":delays, "cutoffs_hz":cutoffs,
+                           "estimator":{k:self.estimator(i) for i,k in enumerate("xyz")}}, out, indent=2)
+                out.write("\n")
+            temp.replace(path)
+            self.status.set("Saved " + Path(path).name)
+        except (ValueError, OSError) as e:
+            self.status.set(str(e))
+        finally:
+            if temp:
+                temp.unlink(missing_ok=True)
+
+    def load_parameters(self):
+        path = filedialog.askopenfilename(title="Load replay parameters", filetypes=[("RLS parameters","*.json")])
+        if not path:
+            return
+        try:
+            doc = json.loads(Path(path).read_text())
+            delays, cutoffs = doc["delays_samples"], doc["cutoffs_hz"]
+            if not isinstance(delays,dict) or set(delays)!=set(ROLES) or not all(
+                    type(v) is int and abs(v)<=2**53 for v in delays.values()):
+                raise ValueError("Expected one integer sample delay per signal.")
+            if not isinstance(cutoffs,dict) or set(cutoffs)!=set(FILTERS) or not all(
+                    type(v) in (int,float) and 0<v<200 for v in cutoffs.values()):
+                raise ValueError("Expected five cutoffs between 0 and 200 Hz.")
+            estimators = doc.get("estimator")
+            if estimators is not None:
+                if not isinstance(estimators,dict) or set(estimators)!=set("xyz"):
+                    raise ValueError("Expected estimator settings for x, y and z.")
+                for values in estimators.values():
+                    validate_estimator(values)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self.status.set(f"Could not load parameters: {e}")
+            return
+        for group, values in (("delay", delays), ("filter", cutoffs)):
+            for k,value in values.items():
+                _,var,scale = self.controls[group,k]
+                if group=="delay":
+                    scale.configure(from_=min(-200,value),to=max(200,value))
+                else:
+                    scale.configure(from_=min(0.1,value),to=max(199.9,value))
+                scale.set(value)
+                var.set(str(value))
+        if estimators is not None:
+            for i,axis_name in enumerate("xyz"):
+                for k,var in self.est_vars[i].items():
+                    var.set(estimators[axis_name][k])
+        self.status.set("Loaded " + Path(path).name)
+        self.schedule()
+
+    def browse(self):
+        path = filedialog.askopenfilename(filetypes=[("DataFlash BIN","*.BIN *.bin"),("All files","*")])
+        if path:
+            self.open(path)
+
+    def open(self,path):
+        self.version += 1
+        version = self.version
+        self.data = None
+        self.status.set("Reading "+Path(path).name+"…")
+        future = self.pool.submit(load_log,path)
+        def check():
+            if self.version != version:
+                return
+            if not future.done():
+                self.root.after(75,check)
+                return
+            try:
+                self.data = future.result()
+                self.panels = None
+                self.filename = Path(path).name
+                self.schedule()
+            except Exception as e:
+                self.status.set(str(e))
+        check()
+
+    def schedule(self):
+        self.labels()
+        if self.data is None:
+            return
+        self.version += 1
+        if self.pending:
+            self.root.after_cancel(self.pending)
+        self.pending = self.root.after(180,self.start)
+
+    def start(self):
+        self.pending = None
+        if self.data is None:
+            return
+        if self.job and not self.job.done():
+            self.pending = self.root.after(75,self.start)
+            return
+        version = self.version
+        axis = self.axis.current()
+        try:
+            delay, cutoffs = self.parameters()
+            fc = [cutoffs[k] for k in FILTERS]
+            est = self.estimator(axis)
+        except ValueError as e:
+            self.status.set(str(e))
+            return
+        self.status.set("Replaying "+self.filename+"…")
+        job = self.pool.submit(replay,self.data,axis,("tau","cmd")[self.torque.current()],
+                               ("derived","logged")[self.accel.current()],delay,fc,est)
+        self.job = job
+        def check():
+            if version != self.version:
+                return
+            if not job.done():
+                self.root.after(50,check)
+                return
+            try:
+                result = job.result()
+                self.draw(axis,*result,reference=est["reference"])
+                self.status.set(f"{self.filename} · {len(result[0]):,} replay samples")
+            except Exception as e:
+                self.status.set(str(e))
+        check()
+
+    def draw(self,axis,t,plot,inverse,online,reference=None):
+        view = None
+        if self.panels is None:
+            self.fig.clear()
+            self.panels = self.fig.subplot_mosaic(
+                [["I","I"],["rate","coupling"],["accel","torque"]])
+            for key in ("coupling", "accel", "torque"):
+                self.panels[key].sharex(self.panels["rate"])
+            for key in ("rate", "coupling"):
+                self.panels[key].tick_params(labelbottom=False)
+            self.overlay = self.panels["torque"].twinx()
+            self.toolbar.update()
+        else:
+            # Shared axes and twinx can request autoscaling when replacement lines
+            # are added. Capture the displayed limits before changing any artists.
+            view = [(ax, ax.get_ylim()) for ax in self.fig.axes]
+            time_limits = {key: self.panels[key].get_xlim() for key in ("I", "rate")}
+            for ax in self.fig.axes:
+                for line in list(ax.lines):
+                    line.remove()
+                ax.relim()
+        self.keys.clear()
+        panels = self.panels
+        names = fields(axis)
+        ax = panels["I"]
+        ax.plot(t,inverse,"-",color="#0054B4",label="Replay inverse inertia")
+        if np.isfinite(online).any():
+            ax.plot(t,online,"-",color="#00643A",label="Onboard inverse inertia")
+        ax.axhline(1/(REFERENCE[axis] if reference is None else reference),ls="-",color="#E87900",label="Reference 1/I")
+        ax.set_ylabel("Inverse inertia (1/kg·m²)")
+        overlay = self.overlay
+        for panel,keys,unit in [("rate",("rate","rate_f"),"rad/s"),("coupling",("other1","other1_f","other2","other2_f"),"rad/s"),
+                                ("accel",("logged","derived"),"rad/s²"),("torque",("tau","torque_f","cmd"),"N·m")]:
+            for k in keys:
+                style_key = names[k] if names[k] in TRACE_COLORS else k
+                panels[panel].plot(t,plot[k],label=names[k],color=TRACE_COLORS[style_key],linestyle="-")
+            panels[panel].set_ylabel(unit)
+        overlay.plot(t,plot["derived"],color=TRACE_COLORS["derived"],linestyle="-",label="derived")
+        overlay.set_ylabel("rad/s²")
+        for key,ax in panels.items():
+            ax.grid(alpha=.25)
+            lines = list(ax.lines)
+            if key=="torque":
+                ax = overlay
+                lines.extend(ax.lines)
+            legend = ax.legend(handles=lines,loc="upper right",fontsize="small")
+            for line,handle,label in zip(lines,legend.get_lines(),legend.get_texts()):
+                curve = (key, line.get_label())
+                self.set_visibility(line,handle,label,curve not in self.hidden_curves)
+                for artist in (handle,label):
+                    artist.set_picker(5)
+                    self.keys[artist] = curve,line,handle,label
+        for k in ("I","accel","torque"):
+            panels[k].set_xlabel("Time from first HTRQ sample (s)")
+        if view is not None:
+            for key, limits in time_limits.items():
+                panels[key].set_xlim(limits)
+            for ax, limits in view:
+                ax.set_ylim(limits)
+        self.canvas.draw_idle()
+
+    @staticmethod
+    def set_visibility(line,handle,label,show):
+        line.set_visible(show)
+        handle.set_alpha(1 if show else .3)
+        label.set_alpha(1 if show else .3)
+
+    def toggle(self,event):
+        if event.artist in self.keys:
+            curve,line,handle,label = self.keys[event.artist]
+            show = not line.get_visible()
+            if show:
+                self.hidden_curves.discard(curve)
+            else:
+                self.hidden_curves.add(curve)
+            self.set_visibility(line,handle,label,show)
+            self.canvas.draw_idle()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = App(root)
+    if len(sys.argv)>1:
+        app.open(sys.argv[1])
+    root.mainloop()

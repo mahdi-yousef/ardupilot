@@ -255,7 +255,7 @@ Vector3f AC_CustomControl_Hinf::update(void)
 
     // Normalize torque demands to ArduPilot control efforts.
     const Vector3f command{
-        constrain_float(torque.x / 3.43f, -1.0f, 1.0f), //5.43
+        constrain_float(torque.x / 3.36f, -1.0f, 1.0f), //5.43
         constrain_float(torque.y / 3.36f, -1.0f, 1.0f),
         constrain_float(torque.z / 0.28f, -1.0f, 1.0f)
     };

@@ -62,7 +62,9 @@ struct Biquad {
 
 struct Replay {
     int axis;
-    const Axis &cfg;
+    Axis cfg;
+    bool reset_enabled = true;
+    float reset_scale = cfg.limit;
     std::array<float,3> estimate;
     std::array<float,9> covariance{};
     float error{}, last_rate{}, diff_rate{}, derivative{}, last_torque{};
@@ -78,11 +80,11 @@ struct Replay {
 
     void reset_covariance() {
         covariance.fill(0);
-        covariance[0] = covariance[4] = covariance[8] = cfg.limit;
+        covariance[0] = covariance[4] = covariance[8] = reset_scale;
     }
 
     void update(float coupling, float torque, float acceleration) {
-        if (error > cfg.reset_error) reset_covariance();
+        if (reset_enabled && error > cfg.reset_error) reset_covariance();
         const auto &P = covariance;
         float h[]{coupling, torque, 1}, gain[3], denominator = 0, prediction = 0;
         for (int i=0; i<3; ++i) {
@@ -114,7 +116,7 @@ struct Replay {
         error = std::abs(acceleration-((coupling*estimate[0]+torque*estimate[1])+estimate[2]));
     }
 
-    void sample(float rate,float other1,float other2,float torque,const float *measured) {
+    void sample(float rate,float other1,float other2,float torque,const float *measured, bool torque_is_filtered) {
         constexpr float dt = static_cast<float>(1.0 / sample_rate_hz);
         static const float alpha = std::exp(-6.28318548F*static_cast<float>(derivative_fc_hz)*dt);
         derivative = (last_rate-diff_rate)/dt*(1-alpha) + alpha*derivative;
@@ -122,7 +124,7 @@ struct Replay {
 
 
 
-        filtered_torque = torque_filter.step(last_torque);
+        filtered_torque = torque_is_filtered ? torque : torque_filter.step(last_torque);
         update(last_other1*last_other2,filtered_torque,
                measured ? *measured : derivative);
         last_torque = torque;
@@ -142,6 +144,9 @@ import sys
 import numpy as np
 from pymavlink import mavutil
 
+# Model reference moments of inertia (kg m^2), defaulting to the stock SITL copter.
+MODEL_REFERENCE_INERTIA = {"x": 0.02296875, "y": 0.02296875, "z": 0.04593750}
+
 exe = sys.argv.pop(1)
 parser = argparse.ArgumentParser(description="Replay one RLS axis from a DataFlash BIN")
 parser.add_argument("bin", type=Path)
@@ -150,25 +155,29 @@ parser.add_argument("--delay", action="append", default=[], metavar="FIELD=SAMPL
 parser.add_argument("--torque", choices=["estimated","commanded"], default="estimated",
                     help="RLS torque source: TauX/Y/Z (default) or cTx/y/z; plot filteredTorque to see the filtered input")
 parser.add_argument("--accel", choices=["derived","logged"], help="default: derived, or logged when delaying the axis acceleration")
-parser.add_argument("--pair", nargs="+", metavar="TRACE", help="overlay two or more traces, each FIELD or FIELD*FACTOR")
+parser.add_argument("--pair", nargs="+", metavar="TRACE", help="use all for the full replay dashboard, or overlay two or more traces, each FIELD or FIELD*FACTOR; use p_filt (x), q_filt (y), or r_filt (z) for the replay-filtered axis rate")
 parser.add_argument("--no-pair", action="store_true")
 parser.add_argument("--no-plot", action="store_true")
 parser.add_argument("--save", type=Path, metavar="PNG")
 parser.add_argument("--inertia", type=float, help="reference inertia in kg m^2")
 args = parser.parse_args()
-if args.pair and len(args.pair)<2:
+all_panels = args.pair == ["all"] and not (args.no_plot or args.no_pair)
+if args.pair and "all" in args.pair and args.pair != ["all"]:
+    parser.error("use --pair all by itself")
+if args.pair and args.pair != ["all"] and len(args.pair)<2:
     parser.error("--pair requires at least two traces")
 idx = "xyz".index(args.axis)
 rate, other1, other2 = ("pqr","qrp","rpq")[idx]
-tau = "Tau" + args.axis.upper() if args.torque=="estimated" else "cT" + args.axis
+estimated, commanded = "Tau" + args.axis.upper(), "cT" + args.axis
+tau = estimated if args.torque=="estimated" else commanded
 dot = rate+"dot"
-pair = [] if args.no_pair or args.no_plot else (args.pair or [dot,"derived"])
+pair = [] if args.no_pair or args.no_plot or all_panels else (args.pair or [dot,"derived"])
 if args.no_plot and args.save:
     parser.error("--no-plot and --save conflict")
-ref = args.inertia if args.inertia is not None else [0.012518877142857142,0.017426693142857143,0.023800416][idx]
+ref = args.inertia if args.inertia is not None else MODEL_REFERENCE_INERTIA[args.axis]
 if not np.isfinite(ref) or ref<=0:
     parser.error("Reference inertia must be positive")
-outputs = ["Ahat","Bhat","Chat","derived","filteredTorque","filteredBhat"]
+outputs = ["Ahat","Bhat","Chat","derived","filteredTorque","filteredBhat",rate+"_filt",other1+"_filt",other2+"_filt"]
 traces = []
 for label in pair:
     field, star, factor = label.partition("*")
@@ -181,7 +190,9 @@ for label in pair:
     traces.append((field, scale, label))
 names = {rate, other1, other2, tau, "TimeUS"}
 names.update(field for field, _, _ in traces if field not in outputs)
-eligible = {rate, other1, other2, tau, dot, "derived"}
+if all_panels:
+    names.update((estimated, commanded, dot))
+eligible = {rate, other1, other2, tau, dot, "derived", "filteredTorque"}
 delays = {}
 for spec in args.delay:
     try:
@@ -194,6 +205,7 @@ for spec in args.delay:
     delays[name] = n
 if args.accel is None:
     args.accel = "logged" if dot in delays else "derived"
+torque_shift = delays.pop("filteredTorque", 0)
 derived_shift = delays.pop("derived", 0)
 if args.accel=="logged":
     if derived_shift:
@@ -237,27 +249,32 @@ if end<=start:
 for key in names:
     shift = delays.get(key,0)
     data[key] = np.asarray(data[key][start-shift:end-shift])
-def run_worker(signals):
+def run_worker(signals, torque_is_filtered=False):
     samples = np.column_stack(signals).astype(np.float32)
     if not np.isfinite(samples).all():
         parser.error("Nonfinite replay input")
-    binary = subprocess.check_output([exe,"--worker",str(idx),str(samples.shape[1])],
+    worker = "--worker-filtered-torque" if torque_is_filtered else "--worker"
+    binary = subprocess.check_output([exe,worker,str(idx),str(samples.shape[1])],
                                      input=samples.tobytes())
     return np.frombuffer(binary,dtype=np.float32).reshape(len(samples),len(outputs)).T
 
 keys = [rate, other1, other2, tau]
 signals = [data[key] for key in keys]
-if derived_shift:
-    if abs(derived_shift) >= len(signals[0]):
-        parser.error("Derived delay exceeds available samples")
-    # Differentiate with the original history, then align the completed signal.
-    derivative = run_worker(signals)[3]
-    first = max(0,derived_shift)
-    stop = len(derivative) + min(0,derived_shift)
-    shifted = derivative[first-derived_shift:stop-derived_shift]
-    data = {key: values[first:stop] for key,values in data.items()}
-    signals = [data[key] for key in keys] + [shifted]
-elif args.accel=="logged":
+if torque_shift or derived_shift:
+    # Filter before shifting, then keep timestamps with valid sources for both traces.
+    first = max(0, derived_shift, torque_shift)
+    stop = len(signals[0]) + min(0, derived_shift, torque_shift)
+    if stop <= first:
+        parser.error("Post-filter delays leave no overlapping samples")
+    history = dict(zip(outputs, run_worker(signals)))
+    shifted = history["derived"][first-derived_shift:stop-derived_shift]
+    data = {key: values[first:stop] for key, values in data.items()}
+    signals = [data[key] for key in keys]
+    if torque_shift:
+        signals[3] = history["filteredTorque"][first-torque_shift:stop-torque_shift]
+    if args.accel == "derived":
+        signals.append(shifted)
+if args.accel == "logged":
     signals.append(data[dot])
 if logged_gains:
     gates = np.array([logged_gains.get(us, np.nan) for us in data["TimeUS"]])
@@ -266,8 +283,8 @@ if logged_gains:
         print(f"Using replay gain for {missing.sum()} rows without a finite HRLS gain.", file=sys.stderr)
     # Keep the optional gain and its validity distinct from acceleration selection.
     signals.extend([np.where(missing, 0, gates), ~missing])
-data.update(zip(outputs,run_worker(signals)))
-if derived_shift:
+data.update(zip(outputs,run_worker(signals, torque_is_filtered=bool(torque_shift))))
+if derived_shift or torque_shift:
     data["derived"] = shifted
 t = (data["TimeUS"].astype(np.float64)-data["TimeUS"][0])*1e-6
 if np.any(np.abs(np.diff(t)-0.0025)>0.0005):
@@ -278,8 +295,14 @@ if not args.no_plot:
     if args.save:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, axes = plt.subplots(1+bool(pair),1,sharex=True,squeeze=False,constrained_layout=True)
-    ax = axes[0,0]
+    if all_panels:
+        fig, panels = plt.subplot_mosaic(
+            [["inertia","inertia"], ["rate","coupling"], ["accel","torque"]],
+            sharex=True, figsize=(13,9), constrained_layout=True)
+        ax = panels["inertia"]
+    else:
+        fig, axes = plt.subplots(1+bool(pair),1,sharex=True,squeeze=False,constrained_layout=True)
+        ax = axes[0,0]
     ax.plot(t,data["filteredBhat"],label="Replay filtered inverse inertia")
     online = np.array([online_by_time.get(us, np.nan) for us in data["TimeUS"]])
     if np.isfinite(online).any():
@@ -291,15 +314,40 @@ if not args.no_plot:
     if pair:
         for field, scale, label in traces:
             axes[1,0].plot(t, data[field] * scale, label=label, alpha=0.8)
+    accel_overlay = None
+    if all_panels:
+        for panel, fields, units in [
+            ("rate", [rate, rate+"_filt"], "Rate (rad/s)"),
+            ("accel", [dot, "derived"], "Acceleration (rad/s²)"),
+            ("coupling", [other1, other1+"_filt", other2, other2+"_filt"], "Rate (rad/s)"),
+            ("torque", [estimated, "filteredTorque", commanded], "Torque (N·m)"),
+        ]:
+            for field in fields:
+                panels[panel].plot(t, data[field], label=field, alpha=0.85)
+            panels[panel].set_ylabel(units)
+        accel_overlay = panels["torque"].twinx()
+        accel_overlay.plot(t, data["derived"], label="derived", color="tab:red", alpha=0.7)
+        accel_overlay.set_ylabel("Acceleration (rad/s²)")
+        panels["accel"].set_xlabel("Time from first replay sample (s)")
+        panels["torque"].set_xlabel("Time from first replay sample (s)")
+    else:
+        axes[-1,0].set_xlabel("Time from first replay sample (s)")
     legend_entries = {}
-    for ax in axes[:,0]:
-        legend = ax.legend(loc="upper right", mode=None, borderpad=0.3,
+    for ax in fig.axes:
+        if ax is not accel_overlay:
+            ax.grid(alpha=.3)
+        if all_panels and ax is panels["torque"]:
+            continue
+        lines = list(ax.lines)
+        if ax is accel_overlay:
+            # Twin axes receive picks only on the upper axis. Host both sets of keys there.
+            lines = list(panels["torque"].lines) + lines
+        legend = ax.legend(handles=lines, loc="upper right", borderpad=0.3,
                            handlelength=1.3, handletextpad=0.4)
-        for trace, key, label in zip(ax.lines, legend.get_lines(), legend.get_texts()):
+        for trace, key, label in zip(lines, legend.get_lines(), legend.get_texts()):
             for artist in (key, label):
                 artist.set_picker(5 if artist is key else True)
                 legend_entries[artist] = (trace, key, label, key.get_alpha())
-        ax.grid(alpha=.3)
 
     def toggle_trace(event):
         if event.artist in legend_entries:
@@ -311,7 +359,6 @@ if not args.no_plot:
             fig.canvas.draw_idle()
 
     fig.canvas.mpl_connect("pick_event", toggle_trace)
-    axes[-1,0].set_xlabel("Time from first replay sample (s)")
     if args.save:
         fig.savefig(args.save,dpi=160)
     else:
@@ -319,13 +366,61 @@ if not args.no_plot:
 )PY";
 
 int main(int argc, char **argv) {
-    if (argc==4 && std::string(argv[1])=="--worker") {
+    // Live replay keeps the complete filter history before aligning the RLS inputs.
+    if (argc == 8 && std::string(argv[1]) == "--live-filters") {
+        const double cutoffs[] = {std::stod(argv[3]), std::stod(argv[4]), std::stod(argv[5]),
+                                  std::stod(argv[6]), std::stod(argv[7])};
+        for (double fc : cutoffs) if (!valid_cutoff(fc)) return 2;
+        Biquad rate(cutoffs[0]), other1(cutoffs[1]), other2(cutoffs[2]), torque(cutoffs[3]);
+        const float dt = static_cast<float>(1.0 / sample_rate_hz);
+        const float alpha = std::exp(-6.28318548F * static_cast<float>(cutoffs[4]) * dt);
+        float prev_rate = 0, prev_prev_rate = 0, prev_torque = 0, derivative = 0;
+        float input[4];
+        while (std::cin.read(reinterpret_cast<char*>(input), sizeof(input))) {
+            derivative = (prev_rate-prev_prev_rate)/dt*(1-alpha) + alpha*derivative;
+            prev_prev_rate = prev_rate;
+            prev_rate = rate.step(input[0]);
+            float out[] = {prev_rate, other1.step(input[1]), other2.step(input[2]),
+                           torque.step(prev_torque), derivative};
+            prev_torque = input[3];
+            std::cout.write(reinterpret_cast<const char*>(out), sizeof(out));
+        }
+        return std::cin.eof() && !std::cin.gcount() && std::cout ? 0 : 1;
+    }
+    if ((argc == 3 || argc == 16) && std::string(argv[1]) == "--live-estimate") {
+        int axis = std::stoi(argv[2]);
+        if (axis < 0 || axis > 2) return 2;
+        Replay replay(axis);
+        if (argc == 16) {
+            replay.estimate = {std::stof(argv[3]), std::stof(argv[4]), std::stof(argv[5])};
+            replay.published_inverse = replay.estimate[1];
+            replay.cfg.reset_error = std::stof(argv[6]);
+            replay.reset_scale = std::stof(argv[7]);
+            replay.cfg.limit = std::stof(argv[8]);
+            replay.reset_enabled = std::stoi(argv[9]) != 0;
+            // Symmetric P0 in Ahat, Bhat, Chat order.
+            const float aa = std::stof(argv[10]), ab = std::stof(argv[11]), ac = std::stof(argv[12]);
+            const float bb = std::stof(argv[13]), bc = std::stof(argv[14]), cc = std::stof(argv[15]);
+            replay.covariance = {aa,ab,ac, ab,bb,bc, ac,bc,cc};
+        }
+        float input[4];
+        while (std::cin.read(reinterpret_cast<char*>(input), sizeof(input))) {
+            replay.update(input[0], input[1], input[2]);
+            const float gate = std::isfinite(input[3]) ? input[3] : replay.inverse_gain;
+            if (std::abs(gate) <= 0.005F)
+                replay.published_inverse = 0.95F*replay.published_inverse + 0.05F*replay.estimate[1];
+            std::cout.write(reinterpret_cast<const char*>(&replay.published_inverse), sizeof(float));
+        }
+        return std::cin.eof() && !std::cin.gcount() && std::cout ? 0 : 1;
+    }
+    const bool filtered_worker = argc==4 && std::string(argv[1])=="--worker-filtered-torque";
+    if (argc==4 && (std::string(argv[1])=="--worker" || filtered_worker)) {
         int axis = std::atoi(argv[2]), width = std::atoi(argv[3]);
         if (axis<0 || axis>2 || (width<4 || width>7)) return 2;
         Replay replay(axis);
         float sample[7];
         while (std::cin.read(reinterpret_cast<char*>(sample),width*sizeof(float))) {
-            replay.sample(sample[0],sample[1],sample[2],sample[3],(width==5 || width==7) ? &sample[4] : nullptr);
+            replay.sample(sample[0],sample[1],sample[2],sample[3],(width==5 || width==7) ? &sample[4] : nullptr, filtered_worker);
             std::cout.write(reinterpret_cast<const char*>(replay.estimate.data()),3*sizeof(float));
             std::cout.write(reinterpret_cast<const char*>(&replay.derivative),sizeof(float));
             std::cout.write(reinterpret_cast<const char*>(&replay.filtered_torque),sizeof(float));
@@ -334,6 +429,9 @@ int main(int argc, char **argv) {
                 replay.published_inverse = 0.95F*replay.published_inverse + 0.05F*replay.estimate[1];
             }
             std::cout.write(reinterpret_cast<const char*>(&replay.published_inverse), sizeof(float));
+            std::cout.write(reinterpret_cast<const char*>(&replay.last_rate), sizeof(float));
+            std::cout.write(reinterpret_cast<const char*>(&replay.last_other1), sizeof(float));
+            std::cout.write(reinterpret_cast<const char*>(&replay.last_other2), sizeof(float));
         }
         return std::cin.eof() && !std::cin.gcount() && std::cout ? 0 : 1;
     }
