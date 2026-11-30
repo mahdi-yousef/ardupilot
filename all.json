@@ -1,0 +1,126 @@
+{
+  "axes": {
+    "x": {
+      "delays_samples": {
+        "rate": 0,
+        "rate_f": 0,
+        "other1": 0,
+        "other1_f": 0,
+        "other2": 0,
+        "other2_f": 0,
+        "tau": 0,
+        "cmd": 0,
+        "torque_f": 0,
+        "derived": 0,
+        "logged": 0
+      },
+      "cutoffs_hz": {
+        "rate": 20.0,
+        "other1": 5.0,
+        "other2": 5.0,
+        "torque_f": 10.0,
+        "derived": 40.0
+      },
+      "torque": 0,
+      "accel": 0
+    },
+    "y": {
+      "delays_samples": {
+        "rate": 0,
+        "rate_f": 0,
+        "other1": 0,
+        "other1_f": 0,
+        "other2": 0,
+        "other2_f": 0,
+        "tau": 0,
+        "cmd": 0,
+        "torque_f": 36,
+        "derived": 0,
+        "logged": 0
+      },
+      "cutoffs_hz": {
+        "rate": 5.0,
+        "other1": 5.0,
+        "other2": 5.0,
+        "torque_f": 10.0,
+        "derived": 40.0
+      },
+      "torque": 0,
+      "accel": 0
+    },
+    "z": {
+      "delays_samples": {
+        "rate": 0,
+        "rate_f": 0,
+        "other1": 0,
+        "other1_f": 0,
+        "other2": 0,
+        "other2_f": 0,
+        "tau": 0,
+        "cmd": 0,
+        "torque_f": 0,
+        "derived": 0,
+        "logged": 0
+      },
+      "cutoffs_hz": {
+        "rate": 5.0,
+        "other1": 5.0,
+        "other2": 5.0,
+        "torque_f": 5.0,
+        "derived": 40.0
+      },
+      "torque": 0,
+      "accel": 0
+    }
+  },
+  "estimator": {
+    "x": {
+      "A": 0.0,
+      "B": 66.6666,
+      "C": 0.0,
+      "epsilon": 10.0,
+      "reset_scale": 20.0,
+      "cap": 20.0,
+      "reference": 0.02296875,
+      "enabled": true,
+      "AA": 20.0,
+      "AB": 0.0,
+      "AC": 0.0,
+      "BB": 20.0,
+      "BC": 0.0,
+      "CC": 20.0
+    },
+    "y": {
+      "A": 0.0,
+      "B": 5.0,
+      "C": 0.0,
+      "epsilon": 0.5,
+      "reset_scale": 10.0,
+      "cap": 10.0,
+      "reference": 0.02296875,
+      "enabled": true,
+      "AA": 10.0,
+      "AB": 0.0,
+      "AC": 0.0,
+      "BB": 10.0,
+      "BC": 0.0,
+      "CC": 10.0
+    },
+    "z": {
+      "A": 0.0,
+      "B": 5.0,
+      "C": 0.0,
+      "epsilon": 20.0,
+      "reset_scale": 90.0,
+      "cap": 90.0,
+      "reference": 0.0459375,
+      "enabled": true,
+      "AA": 90.0,
+      "AB": 0.0,
+      "AC": 0.0,
+      "BB": 90.0,
+      "BC": 0.0,
+      "CC": 90.0
+    }
+  }
+}

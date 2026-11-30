@@ -16,10 +16,16 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 
 WORKER = Path(__file__).resolve().with_name("RLS")
 ROLES = ("rate", "rate_f", "other1", "other1_f", "other2", "other2_f",
-         "tau", "cmd", "torque_f", "derived", "logged")
-FILTERS = ("rate", "other1", "other2", "torque_f", "derived")
-DEFAULT_FC = (5, 5, 5, 5, 40)
-REFERENCE = (0.02296875, 0.02296875, 0.0459375)
+         "tau", "cmd", "torque_f", "derived", "logged", "gz_tau", "gz_alpha", "gz_alpha_f", "sitl", "sitl_f")
+ACCEL_INPUTS = ("derived", "logged", "gz_alpha_f")
+FILTERS = ("rate", "other1", "other2", "torque_f", "derived", "gz_alpha_f", "sitl_f")
+DEFAULT_FC = (5, 5, 5, 5, 40, 40, 5)
+VEHICLE_INERTIA = {
+    # Phase-averaged inertia of the spinning, ungimballed iris_with_standoffs.
+    "Gazebo Iris": (0.01283279, 0.01711279, 0.02380042),
+    "AP SITL": (0.02296875, 0.02296875, 0.0459375),
+    "Tarot X8": (1.00191661, 0.99500169, 1.64067760),
+}
 
 
 EST_FIELDS = {
@@ -30,10 +36,12 @@ EST_FIELDS = {
 P_FIELDS = ("AA","AB","AC","BB","BC","CC")
 
 
-def default_estimator(axis):
+def default_estimator(axis, vehicle="Gazebo Iris"):
+    inertia = VEHICLE_INERTIA[vehicle][axis]
+    initial_inverse = 1.66 / inertia if vehicle == "Tarot X8" else 1 / (0.015, 0.015, 0.031)[axis]
     scale = (20,10,90)[axis]
-    return dict(A=0, B=1/(0.015,0.015,0.031)[axis], C=0, epsilon=(10,10,20)[axis],
-                reset_scale=scale, cap=scale, reference=REFERENCE[axis], enabled=True,
+    return dict(A=0, B=initial_inverse, C=0, epsilon=(10,10,20)[axis],
+                reset_scale=scale, cap=scale, reference=inertia, enabled=True,
                 AA=scale, AB=0, AC=0, BB=scale, BC=0, CC=scale)
 
 
@@ -59,7 +67,7 @@ TRACE_COLORS = {
     "q": "#00643A", "q_filt": "#C52233",
     "r": "#6839A4", "r_filt": "#008897",
     "tau": "#0054B4", "torque_f": "#E87900",
-    "cmd": "#00643A", "derived": "#C52233", "logged": "#0054B4",
+    "sitl": "#6839A4", "sitl_f": "#008897", "cmd": "#00643A", "derived": "#C52233", "logged": "#0054B4",
 }
 
 
@@ -68,20 +76,25 @@ def fields(axis):
     letter = "xyz"[axis]
     return dict(zip(ROLES, (rate, rate+"_filt", a, a+"_filt", b, b+"_filt",
                             "Tau"+letter.upper(), "cT"+letter, "filteredTorque",
-                            "derived", rate+"dot")))
+                            "derived", rate+"dot", "GZ tau "+letter, "GZ "+rate+"dot", "GZ "+rate+"dot filtered",
+                            ("STRQ.Tx" if axis==0 else "-STRQ.T"+letter), "STRQ filtered")))
 
 
 def load_log(path):
-    rows, online = [], {}
+    rows, online, clocks, sitl = [], {}, [], {}
     names = "TimeUS p q r pdot qdot rdot TauX TauY TauZ cTx cTy cTz".split()
     log = mavutil.mavlink_connection(str(path))
     try:
         while True:
-            msg = log.recv_match(type=["HTRQ", "HRLS"])
+            msg = log.recv_match(type=["HTRQ", "HRLS", "GZTM", "STRQ"])
             if msg is None:
                 break
             if msg.get_type() == "HTRQ":
                 rows.append([getattr(msg, key, np.nan) for key in names])
+            elif msg.get_type() == "STRQ":
+                sitl[msg.TimeUS] = [getattr(msg, k, np.nan) for k in ("Tx","Ty","Tz")]
+            elif msg.get_type() == "GZTM":
+                clocks.append((msg.TimeUS,msg.GzUS,msg.Run))
             else:
                 online[msg.TimeUS] = [getattr(msg, k, np.nan) for k in
                                       ("InvIxHat","InvIyHat","InvIzHat","KIx","KIy","KIz")]
@@ -91,7 +104,58 @@ def load_log(path):
         raise ValueError("No HTRQ samples in this BIN.")
     data = dict(zip(names, np.asarray(rows).T))
     data["online"] = np.asarray([online.get(t, (np.nan,)*6) for t in data["TimeUS"]])
+    data["clock"] = np.asarray(clocks)
+    # Match each controller sample to the most recent physics sample, at most
+    # 10 ms old. Preserve missing coverage instead of extrapolating stale torque.
+    data["sitl"] = np.full((len(rows),3), np.nan)
+    if sitl:
+        times = np.array(sorted(sitl))
+        values = np.array([sitl[t] for t in times]) * [1,-1,-1]
+        indices = np.searchsorted(times, data["TimeUS"], side="right")-1
+        valid = (indices>=0) & (data["TimeUS"]-times[np.maximum(indices,0)]<=10000)
+        data["sitl"][valid] = values[indices[valid]]
     return data
+
+
+def attach_gazebo(data, path):
+    with open(path) as stream:
+        marker = stream.readline().strip()
+        if not marker.startswith("# RLS_GZ_RUN="):
+            raise ValueError("Choose a Gazebo body_frd.csv recording.")
+        run = int(marker.split("=")[1])
+        table = np.genfromtxt(stream, delimiter=",", names=True, ndmin=1)
+    clock = data["clock"]
+    if len(clock)<2 or not np.all(clock[:,2]==run):
+        raise ValueError("The BIN needs matching GZTM clock records from this Gazebo run.")
+    sim = table["sim_us"]
+    if len(sim)<2 or np.any(np.diff(sim)<=0) or np.any(np.diff(clock[:,:2],axis=0)<=0):
+        raise ValueError("Gazebo or BIN clock restarted or has too few samples.")
+    t = data["TimeUS"]
+    target = np.interp(t,clock[:,0],clock[:,1],left=np.nan,right=np.nan)
+    valid = (target>=sim[0]) & (target<=sim[-1])
+    ix = np.flatnonzero(valid)
+    if len(ix)<2:
+        raise ValueError("No shared recording interval.")
+    # A changing clock offset across a sparsely sampled anchor pair cannot
+    # locate a reset or a no-lockstep time jump within that interval.
+    brackets = np.clip(np.searchsorted(clock[:,0],t[ix]),1,len(clock)-1)
+    offset = clock[:,0]-clock[:,1]
+    if np.any(abs(offset[brackets]-offset[brackets-1])>np.median(np.diff(sim))):
+        raise ValueError("Clock mapping jumps within the replay interval. Record a fresh lockstep run.")
+    j = np.clip(np.searchsorted(sim,target[ix]),1,len(sim)-1)
+    if np.any(sim[j]-sim[j-1]>3*np.median(np.diff(sim))):
+        raise ValueError("Gazebo recording has missing physics steps in the replay interval.")
+    merged = {k:v[ix] for k,v in data.items() if k!="clock"}
+    merged["origin"] = t[0]
+    for signal in ("tau","alpha"):
+        for axis in "xyz":
+            values = table[signal+"_"+axis]
+            if not np.isfinite(values).all():
+                raise ValueError("Nonfinite values in Gazebo CSV.")
+            # HTRQ records the Simulink FLU inputs and outputs.
+            sign = 1 if axis=="x" else -1
+            merged["gz_"+signal+axis] = sign*np.interp(target[ix],sim,values)
+    return merged
 
 
 def worker(mode, args, columns, width):
@@ -102,21 +166,52 @@ def worker(mode, args, columns, width):
 
 
 def replay(data, axis, torque, accel, delay, fc, estimator=None):
+    time_origin = data.get("origin", data["TimeUS"][0])
+    if torque == "sitl":
+        valid = np.isfinite(data["sitl"][:,axis])
+        if not valid.any():
+            raise ValueError("No timestamp-aligned STRQ torque. Choose a BIN containing HTRQ and STRQ.")
+        first,last = np.flatnonzero(valid)[[0,-1]]
+        if not valid[first:last+1].all():
+            raise ValueError("STRQ has missing/nonfinite samples or gaps over 10 ms within this run.")
+        data = {k:v[first:last+1] for k,v in data.items() if k not in ("clock","origin")}
     names = fields(axis)
     raw = {k: data[names[k]] for k in ("rate","other1","other2","tau","cmd","logged")}
-    inputs = [raw[k] for k in ("rate","other1","other2",torque)]
-    if not all(np.isfinite(v).all() for v in inputs + ([raw["logged"]] if accel=="logged" else [])):
+    if "gz_taux" in data:
+        raw["gz_tau"] = data["gz_tau"+"xyz"[axis]]
+        raw["gz_alpha"] = data["gz_alpha"+"xyz"[axis]]
+    elif torque=="gz_tau" or accel=="gz_alpha_f":
+        raise ValueError("Browse to the matching Gazebo CSV first.")
+    ordinary_source = "tau" if torque == "sitl" else torque
+    inputs = [raw[k] for k in ("rate","other1","other2",ordinary_source)]
+    selected = inputs[:3] + [data["sitl"][:,axis] if torque == "sitl" else inputs[3]]
+    if not all(np.isfinite(v).all() for v in selected + ([raw["logged"]] if accel=="logged" else [])):
         raise ValueError("Selected inputs contain missing or nonfinite samples.")
-    filtered = worker("--live-filters", [axis,*fc], inputs, 5)
+    filtered = worker("--live-filters", [axis,*fc[:5]], inputs, 5)
     series = dict(raw, **dict(zip(("rate_f","other1_f","other2_f","torque_f","derived"), filtered)))
+    if "sitl" in data and np.isfinite(data["sitl"][:,axis]).any():
+        series["sitl"] = data["sitl"][:,axis]
+        sitl_inputs = inputs[:3] + [np.nan_to_num(series["sitl"])]
+        filtered_sitl = worker("--live-filters", [axis,*fc[:3],fc[6],fc[4]], sitl_inputs, 5)[3].copy()
+        filtered_sitl[~np.isfinite(series["sitl"])] = np.nan
+        series["sitl_f"] = filtered_sitl
+    torque_key = "sitl_f" if torque == "sitl" else "torque_f"
+    if "gz_alpha" in raw:
+        # Use the same 400 Hz rate-channel Butterworth as the existing replay.
+        series["gz_alpha_f"] = worker("--live-filters", [axis,fc[5],*fc[1:5]],
+                                      [raw["gz_alpha"],*inputs[1:]],5)[0]
     # Fixed filters commute with shifts. Filter the complete log once, then add
     # parent and child delays and align each branch before estimating.
     shifts = delay.copy()
     for child, parent in (("rate_f","rate"),("other1_f","other1"),("other2_f","other2"),
-                          ("torque_f",torque),("derived","rate_f")):
+                          ("torque_f",ordinary_source),("derived","rate_f")):
         shifts[child] += shifts[parent]
+    if "sitl_f" in series:
+        shifts["sitl_f"] += shifts["sitl"]
+    if "gz_alpha_f" in series:
+        shifts["gz_alpha_f"] += shifts["gz_alpha"]
     # The existing replay uses the previous sample of each filtered coupling rate.
-    required = [shifts["other1_f"], shifts["other2_f"], shifts["torque_f"], shifts[accel]]
+    required = [shifts["other1_f"], shifts["other2_f"], shifts[torque_key], shifts[accel]]
     start = max(0,*required)
     end = len(data["TimeUS"]) + min(0,*required)
     if start >= end:
@@ -137,8 +232,8 @@ def replay(data, axis, torque, accel, delay, fc, estimator=None):
     validate_estimator(est)
     args = [axis, est["A"], est["B"], est["C"], est["epsilon"], est["reset_scale"], est["cap"],
             int(est["enabled"]), *(est[k] for k in P_FIELDS)]
-    inverse, = worker("--live-estimate", args, [coupling, plot["torque_f"],plot[accel],online[:,axis+3]], 1)
-    return (data["TimeUS"][start:end]-data["TimeUS"][0])*1e-6, plot, inverse, online[:,axis]
+    inverse, = worker("--live-estimate", args, [coupling, plot[torque_key],plot[accel],online[:,axis+3]], 1)
+    return (data["TimeUS"][start:end]-time_origin)*1e-6, plot, inverse, online[:,axis]
 
 
 class App:
@@ -153,11 +248,16 @@ class App:
         sidebar = ttk.Frame(root, padding=8)
         sidebar.pack(side="left", fill="y")
         ttk.Button(sidebar,text="Browse BIN…",command=self.browse).pack(fill="x")
+        ttk.Button(sidebar,text="Browse Gazebo CSV…",command=self.browse_gz).pack(fill="x")
+        self.vehicle = self.choice(sidebar,"Vehicle",tuple(VEHICLE_INERTIA))
+        self.vehicle.bind("<<ComboboxSelected>>", self.switch_vehicle)
+        self.drawn_vehicle = None
         self.axis = self.choice(sidebar,"Axis",("Roll (x)","Pitch (y)","Yaw (z)"))
-        self.torque = self.choice(sidebar,"Torque input",("Estimated","Commanded"))
-        self.accel = self.choice(sidebar,"Acceleration input",("Derived","Logged"))
+        self.torque = self.choice(sidebar,"Torque input",("Estimated","Commanded","Gazebo","SITL STRQ"))
+        self.accel = self.choice(sidebar,"Acceleration input",("Derived","Logged","Gazebo"))
         tabs = ttk.Notebook(sidebar)
         tabs.pack(fill="x",pady=8)
+        self.restoring = False
         self.controls = {}
         for title,keys,defaults,lo,hi in [
             ("Delay · samples", ROLES, [0]*len(ROLES), -200,200),
@@ -176,6 +276,8 @@ class App:
                 entry.grid(row=row,column=2)
                 self.controls[group,k] = (label,var,scale)
                 def slide(x,v=var,g=group):
+                    if self.restoring:
+                        return
                     v.set(str(round(float(x))) if g=="delay" else f"{float(x):.1f}")
                     self.schedule()
                 scale.configure(command=slide)
@@ -233,6 +335,9 @@ class App:
         self.keys = {}
         self.hidden_curves = set()
         self.canvas.mpl_connect("pick_event",self.toggle)
+        self.active_axis = 0
+        self.axis_settings = [self.snapshot_inputs() for _ in range(3)]
+        self.axis.bind("<<ComboboxSelected>>", self.switch_axis)
         self.labels()
         root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -249,6 +354,46 @@ class App:
         box.pack(side="right")
         box.bind("<<ComboboxSelected>>",lambda _: self.schedule())
         return box
+
+    def snapshot_inputs(self):
+        return ({key:var.get() for key,(_,var,_) in self.controls.items()},
+                self.torque.current(), self.accel.current())
+
+    def restore_inputs(self):
+        values, torque, accel = self.axis_settings[self.active_axis]
+        self.restoring = True
+        try:
+            self.torque.current(torque)
+            self.accel.current(accel)
+            for key,text in values.items():
+                _,var,scale = self.controls[key]
+                try:
+                    value = float(text)
+                    if np.isfinite(value):
+                        low,high = (-200,200) if key[0]=="delay" else (0.1,199.9)
+                        scale.configure(from_=min(low,value),to=max(high,value))
+                        scale.set(value)
+                except ValueError:
+                    pass  # Keep unfinished entry text when switching away and back.
+                var.set(text)
+        finally:
+            self.restoring = False
+
+    def apply_vehicle_defaults(self):
+        for axis, values in enumerate(self.est_vars):
+            defaults = default_estimator(axis, self.vehicle.get())
+            for key in ("reference", "B"):
+                values[key].set(str(defaults[key]))
+
+    def switch_vehicle(self,event):
+        self.apply_vehicle_defaults()
+        self.schedule()
+
+    def switch_axis(self,event):
+        self.axis_settings[self.active_axis] = self.snapshot_inputs()
+        self.active_axis = self.axis.current()
+        self.restore_inputs()
+        self.schedule()
 
     def estimator(self,axis):
         values = {k:(v.get() if k=="enabled" else float(v.get())) for k,v in self.est_vars[axis].items()}
@@ -278,10 +423,18 @@ class App:
             return
         temp = None
         try:
-            delays, cutoffs = self.parameters()
+            self.axis_settings[self.active_axis] = self.snapshot_inputs()
+            inputs = {}
+            for axis_name,(values,torque,accel) in zip("xyz",self.axis_settings):
+                delays = {k:int(values["delay",k]) for k in ROLES}
+                cutoffs = {k:float(values["filter",k]) for k in FILTERS}
+                if not all(0<v<200 for v in cutoffs.values()):
+                    raise ValueError(f"Invalid {axis_name}-axis cutoff.")
+                inputs[axis_name] = dict(delays_samples=delays, cutoffs_hz=cutoffs,
+                                         torque=torque, accel=accel)
             with NamedTemporaryFile("w", dir=Path(path).parent, delete=False) as out:
                 temp = Path(out.name)
-                json.dump({"delays_samples":delays, "cutoffs_hz":cutoffs,
+                json.dump({"vehicle":self.vehicle.get(), "axes":inputs,
                            "estimator":{k:self.estimator(i) for i,k in enumerate("xyz")}}, out, indent=2)
                 out.write("\n")
             temp.replace(path)
@@ -298,31 +451,60 @@ class App:
             return
         try:
             doc = json.loads(Path(path).read_text())
-            delays, cutoffs = doc["delays_samples"], doc["cutoffs_hz"]
-            if not isinstance(delays,dict) or set(delays)!=set(ROLES) or not all(
-                    type(v) is int and abs(v)<=2**53 for v in delays.values()):
-                raise ValueError("Expected one integer sample delay per signal.")
-            if not isinstance(cutoffs,dict) or set(cutoffs)!=set(FILTERS) or not all(
-                    type(v) in (int,float) and 0<v<200 for v in cutoffs.values()):
-                raise ValueError("Expected five cutoffs between 0 and 200 Hz.")
+            if "axes" in doc:
+                records = doc["axes"]
+                if not isinstance(records,dict) or set(records)!=set("xyz"):
+                    raise ValueError("Expected input settings for x, y and z.")
+            else:
+                records = {"xyz"[self.active_axis]:doc}
+            restored = {}
+            for name,item in records.items():
+                delays, cutoffs = item["delays_samples"], item["cutoffs_hz"]
+                legacy_sitl = "sitl_f" in cutoffs and "gz_alpha_f" not in cutoffs
+                unified = "sitl_f" in cutoffs and "gz_alpha_f" in cutoffs
+                if isinstance(delays,dict) and isinstance(cutoffs,dict):
+                    for key in ("gz_tau","gz_alpha","gz_alpha_f","sitl","sitl_f"):
+                        delays.setdefault(key,0)
+                    cutoffs.setdefault("gz_alpha_f",40)
+                    cutoffs.setdefault("sitl_f",5)
+                if not isinstance(delays,dict) or set(delays)!=set(ROLES) or not all(
+                        type(v) is int and abs(v)<=2**53 for v in delays.values()):
+                    raise ValueError("Expected one integer sample delay per signal.")
+                if not isinstance(cutoffs,dict) or set(cutoffs)!=set(FILTERS) or not all(
+                        type(v) in (int,float) and 0<v<200 for v in cutoffs.values()):
+                    raise ValueError("Expected cutoffs between 0 and 200 Hz.")
+                torque = item.get("torque",self.torque.current())
+                accel = item.get("accel",self.accel.current())
+                if torque not in (0,1,2,3) or accel not in (0,1,2,3):
+                    raise ValueError("Invalid replay input selection.")
+                values = {(group,k):str(v) for group,fields in (("delay",delays),("filter",cutoffs))
+                          for k,v in fields.items()}
+                # Older presets used index 3 for raw Gazebo. Both map to Gazebo now.
+                if "torque" in item and not unified:
+                    torque = 3 if legacy_sitl and torque == 2 else min(torque,2)
+                restored["xyz".index(name)] = (values,torque,min(accel,2))
             estimators = doc.get("estimator")
             if estimators is not None:
                 if not isinstance(estimators,dict) or set(estimators)!=set("xyz"):
                     raise ValueError("Expected estimator settings for x, y and z.")
                 for values in estimators.values():
                     validate_estimator(values)
+            vehicle = doc.get("vehicle", "Iris" if estimators is not None else self.vehicle.get())
+            if vehicle == "Iris":
+                # Older Iris presets used the internal SITL reference by default.
+                refs = tuple(estimators[k]["reference"] for k in "xyz") if estimators else None
+                vehicle = "AP SITL" if refs in (None, VEHICLE_INERTIA["AP SITL"]) else "Gazebo Iris"
+            if vehicle not in VEHICLE_INERTIA:
+                raise ValueError("Unknown vehicle in replay parameters.")
         except (OSError, ValueError, KeyError, TypeError) as e:
             self.status.set(f"Could not load parameters: {e}")
             return
-        for group, values in (("delay", delays), ("filter", cutoffs)):
-            for k,value in values.items():
-                _,var,scale = self.controls[group,k]
-                if group=="delay":
-                    scale.configure(from_=min(-200,value),to=max(200,value))
-                else:
-                    scale.configure(from_=min(0.1,value),to=max(199.9,value))
-                scale.set(value)
-                var.set(str(value))
+        for axis,inputs in restored.items():
+            self.axis_settings[axis] = inputs
+        self.restore_inputs()
+        if self.vehicle.get() != vehicle:
+            self.vehicle.set(vehicle)
+            self.apply_vehicle_defaults()
         if estimators is not None:
             for i,axis_name in enumerate("xyz"):
                 for k,var in self.est_vars[i].items():
@@ -330,8 +512,23 @@ class App:
         self.status.set("Loaded " + Path(path).name)
         self.schedule()
 
+    def browse_gz(self):
+        if self.data is None:
+            self.status.set("Open the matching BIN first.")
+            return
+        path = filedialog.askopenfilename(initialdir=self.bin_path.parent.parent/"gz_logs",
+                                          filetypes=[("Gazebo body CSV","*.csv")])
+        if path:
+            try:
+                self.data = attach_gazebo(self.bin_data,path)
+                self.filename = self.bin_path.name+" + "+Path(path).name
+                self.panels = None
+                self.schedule()
+            except (ValueError, OSError, KeyError) as e:
+                self.status.set(str(e))
+
     def browse(self):
-        path = filedialog.askopenfilename(filetypes=[("DataFlash BIN","*.BIN *.bin"),("All files","*")])
+        path = filedialog.askopenfilename(initialdir=str(Path.home()/"sitl-runs"), filetypes=[("DataFlash BIN","*.BIN *.bin"),("All files","*")])
         if path:
             self.open(path)
 
@@ -348,7 +545,8 @@ class App:
                 self.root.after(75,check)
                 return
             try:
-                self.data = future.result()
+                self.bin_data = self.data = future.result()
+                self.bin_path = Path(path)
                 self.panels = None
                 self.filename = Path(path).name
                 self.schedule()
@@ -382,8 +580,8 @@ class App:
             self.status.set(str(e))
             return
         self.status.set("Replaying "+self.filename+"…")
-        job = self.pool.submit(replay,self.data,axis,("tau","cmd")[self.torque.current()],
-                               ("derived","logged")[self.accel.current()],delay,fc,est)
+        job = self.pool.submit(replay,self.data,axis,("tau","cmd","gz_tau","sitl")[self.torque.current()],
+                               ACCEL_INPUTS[self.accel.current()],delay,fc,est)
         self.job = job
         def check():
             if version != self.version:
@@ -410,6 +608,9 @@ class App:
             for key in ("rate", "coupling"):
                 self.panels[key].tick_params(labelbottom=False)
             self.overlay = self.panels["torque"].twinx()
+            for key in ("rate", "coupling", "accel", "torque"):
+                self.panels[key].callbacks.connect("xlim_changed", self.scale_overlay)
+            self.overlay.callbacks.connect("xlim_changed", self.scale_overlay)
             self.toolbar.update()
         else:
             # Shared axes and twinx can request autoscaling when replacement lines
@@ -427,16 +628,21 @@ class App:
         ax.plot(t,inverse,"-",color="#0054B4",label="Replay inverse inertia")
         if np.isfinite(online).any():
             ax.plot(t,online,"-",color="#00643A",label="Onboard inverse inertia")
-        ax.axhline(1/(REFERENCE[axis] if reference is None else reference),ls="-",color="#E87900",label="Reference 1/I")
+        vehicle = self.vehicle.get()
+        ax.axhline(1/(VEHICLE_INERTIA[vehicle][axis] if reference is None else reference),ls="-",color="#E87900",label="Reference 1/I")
         ax.set_ylabel("Inverse inertia (1/kg·m²)")
         overlay = self.overlay
+        accel_input = ACCEL_INPUTS[self.accel.current()]
         for panel,keys,unit in [("rate",("rate","rate_f"),"rad/s"),("coupling",("other1","other1_f","other2","other2_f"),"rad/s"),
-                                ("accel",("logged","derived"),"rad/s²"),("torque",("tau","torque_f","cmd"),"N·m")]:
+                                ("accel",("logged","derived","gz_alpha","gz_alpha_f"),"rad/s²"),("torque",("tau","torque_f","cmd","gz_tau","sitl","sitl_f"),"N·m")]:
             for k in keys:
+                if k not in plot or (k == "derived" and accel_input == "gz_alpha_f"):
+                    continue
                 style_key = names[k] if names[k] in TRACE_COLORS else k
-                panels[panel].plot(t,plot[k],label=names[k],color=TRACE_COLORS[style_key],linestyle="-")
+                panels[panel].plot(t,plot[k],label=names[k],color=TRACE_COLORS.get(style_key, "#8844aa" if k!="gz_alpha_f" else "#178783"),linestyle="-")
             panels[panel].set_ylabel(unit)
-        overlay.plot(t,plot["derived"],color=TRACE_COLORS["derived"],linestyle="-",label="derived")
+        overlay.plot(t, plot[accel_input], color=TRACE_COLORS.get(accel_input, "#178783"),
+                     linestyle="-", label=names[accel_input])
         overlay.set_ylabel("rad/s²")
         for key,ax in panels.items():
             ax.grid(alpha=.25)
@@ -457,8 +663,38 @@ class App:
             for key, limits in time_limits.items():
                 panels[key].set_xlim(limits)
             for ax, limits in view:
-                ax.set_ylim(limits)
+                if ax not in (panels["torque"], overlay):
+                    ax.set_ylim(limits)
+        if vehicle in ("Gazebo Iris", "Tarot X8") or self.drawn_vehicle != vehicle:
+            self.fit_inertia()
+        self.drawn_vehicle = vehicle
+        self.scale_overlay(panels["torque"])
         self.canvas.draw_idle()
+
+    def fit_inertia(self):
+        ax = self.panels["I"]
+        ax.relim(visible_only=True)
+        ax.autoscale(enable=True, axis="y")
+
+    def scale_overlay(self, source):
+        # Each axis uses its own visible peak, with zero halfway up the plot.
+        left, right = sorted(source.get_xlim())
+        if right >= 5.0:
+            left = max(left, 5.0)
+        for ax in (self.panels["torque"], self.overlay):
+            peak = 0.0
+            for line in ax.lines:
+                if not line.get_visible():
+                    continue
+                x, y = line.get_data()
+                start = np.searchsorted(x, left)
+                end = np.searchsorted(x, right, side='right')
+                values = np.asarray(y)[start:end]
+                values = values[np.isfinite(values)]
+                if values.size:
+                    peak = max(peak, float(np.max(np.abs(values))))
+            extent = 1.05 * peak if peak else 1.0
+            ax.set_ylim(-extent, extent)
 
     @staticmethod
     def set_visibility(line,handle,label,show):
@@ -475,6 +711,10 @@ class App:
             else:
                 self.hidden_curves.add(curve)
             self.set_visibility(line,handle,label,show)
+            if curve[0] == 'I' and self.vehicle.get() in ('Gazebo Iris', 'Tarot X8'):
+                self.fit_inertia()
+            if curve[0] == 'torque':
+                self.scale_overlay(self.panels['torque'])
             self.canvas.draw_idle()
 
 

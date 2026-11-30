@@ -22,7 +22,8 @@
 #include <AP_Filesystem/AP_Filesystem.h>
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 #include "SIM_Aircraft.h"
-
+#include <AP_HAL/AP_HAL.h>
+#include <AP_Logger/AP_Logger.h>
 #include "SIM_config.h"
 
 #include <stdio.h>
@@ -913,6 +914,22 @@ void Frame::calculate_forces(const Aircraft &aircraft,
         rot_accel.y -= gyro.y * radians(400.0) / terminal_rotation_rate;
         rot_accel.z -= gyro.z * radians(400.0) / terminal_rotation_rate;
     }
+    
+    #if HAL_LOGGING_ENABLED
+    // Body FRD coordinates. Torque is in N*m, rates in rad/s,
+    // angular acceleration in rad/s^2, and inertia in kg*m^2.
+    AP::logger().WriteStreaming(
+        "STRQ",
+        "TimeUS,Tx,Ty,Tz,Ax,Ay,Az,p,q,r,Ix,Iy,Iz",
+        "Qffffffffffff",
+        AP_HAL::micros64(),
+        torque.x, torque.y, torque.z,
+        rot_accel.x, rot_accel.y, rot_accel.z,
+        gyro.x, gyro.y, gyro.z,
+        moment_of_inertia.x,
+        moment_of_inertia.y,
+        moment_of_inertia.z);
+    #endif
 
     if (is_positive(areaCd)) {
         // use the model params to calculate drag

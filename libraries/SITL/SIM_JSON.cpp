@@ -541,6 +541,14 @@ void JSON::recv_fdm(const struct sitl_input &input)
         // match actual frame rate with desired speedup
         time_advance();
     }
+    // Pair the timestamp sent by Gazebo with the clock published in the SITL FDM.
+    // Enable only for an explicitly paired Gazebo replay session.
+    static const char *gz_run = getenv("RLS_GZ_RUN");
+    if (gz_run != nullptr && frame_counter % 50 == 0) {
+        AP::logger().WriteStreaming("GZTM", "TimeUS,GzUS,Run", "QQI",
+                                    time_now_us, uint64_t(llround(state.timestamp_s * 1.0e6)),
+                                    uint32_t(strtoul(gz_run, nullptr, 10)));
+    }
     last_timestamp_s = state.timestamp_s;
     frame_counter++;
 

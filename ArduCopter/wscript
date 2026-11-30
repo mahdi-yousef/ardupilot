@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 
 def build(bld):
+    # Preserve the comparisons emitted by Simulink in the generated Tarot library.
+    bld.env.AP_LIB_EXTRA_CXXFLAGS["AC_Simulink_X8"] = ["-Wno-float-equal"]
     vehicle = bld.path.name
     ap_libraries = bld.ap_common_vehicle_libraries() + [
         'AC_AttitudeControl',
         'AC_CustomControl',
         'AC_Simulink',
+        'AC_Simulink_X8',
         'AC_InputManager',
         'AC_PrecLand',
         'AC_Sprayer',

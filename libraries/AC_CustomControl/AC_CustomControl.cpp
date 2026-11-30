@@ -8,6 +8,7 @@
 // #include "AC_CustomControl_Empty.h"
 #include "AC_CustomControl_PID.h"
 #include "AC_CustomControl_Hinf.h"
+#include "AC_CustomControl_Hinf_X8.h"
 #include <GCS_MAVLink/GCS.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_Scheduler/AP_Scheduler.h>
@@ -17,7 +18,7 @@ const AP_Param::GroupInfo AC_CustomControl::var_info[] = {
     // @Param: _TYPE
     // @DisplayName: Custom control type
     // @Description: Custom control type to be used
-    // @Values: 0:None, 1:Empty, 2:PID
+    // @Values: 0:None,1:Empty,2:PID,3:Hinf Iris,4:Hinf Tarot X8
     // @RebootRequired: True
     // @User: Advanced
     AP_GROUPINFO_FLAGS("_TYPE", 1, AC_CustomControl, _controller_type, 0, AP_PARAM_FLAG_ENABLE),
@@ -37,6 +38,9 @@ const AP_Param::GroupInfo AC_CustomControl::var_info[] = {
     AP_SUBGROUPVARPTR(_backend, "2_", 7, AC_CustomControl, _backend_var_info[1]),
     // parameters for Hinf controller
     AP_SUBGROUPVARPTR(_backend, "3_", 8, AC_CustomControl, _backend_var_info[2]),
+    // @Group: 4_
+    // @Path: AC_CustomControl_Hinf_X8.cpp
+    AP_SUBGROUPVARPTR(_backend, "4_", 9, AC_CustomControl, _backend_var_info[3]),
     AP_GROUPEND
 };
 
@@ -70,6 +74,10 @@ void AC_CustomControl::init(void)
         case CustomControlType::CONT_Hinf:
             _backend = NEW_NOTHROW AC_CustomControl_Hinf(*this, _ahrs, _att_control, _motors, _dt);
             _backend_var_info[get_type()] = AC_CustomControl_Hinf::var_info;
+            break;
+        case CustomControlType::CONT_Hinf_X8:
+            _backend = NEW_NOTHROW AC_CustomControl_Hinf_X8(*this, _ahrs, _att_control, _motors, _dt);
+            _backend_var_info[get_type()] = AC_CustomControl_Hinf_X8::var_info;
             break;
         default:
             return;

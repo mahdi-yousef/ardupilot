@@ -100,8 +100,8 @@ Vector3f AC_CustomControl_Hinf::update(void)
 
     // Estimate rotor-generated torque from PWM, in ArduPilot FRD axes.
     // Physical output channels 1..4 drive Iris rotors 0..3.
-    constexpr float kf = 1.842e-5f;
-    constexpr float km = 1.998e-7f;
+    constexpr float kf = 1.842e-5f; //1.842
+    constexpr float km = 1.998e-7f;  //1.998e-7f
 
     constexpr float x[4] = {
         0.13f, -0.13f, 0.13f, -0.13f
@@ -255,7 +255,7 @@ Vector3f AC_CustomControl_Hinf::update(void)
 
     // Normalize torque demands to ArduPilot control efforts.
     const Vector3f command{
-        constrain_float(torque.x / 3.36f, -1.0f, 1.0f), //5.43
+        constrain_float(torque.x / 5.43f, -1.0f, 1.0f), //5.43
         constrain_float(torque.y / 3.36f, -1.0f, 1.0f),
         constrain_float(torque.z / 0.28f, -1.0f, 1.0f)
     };
