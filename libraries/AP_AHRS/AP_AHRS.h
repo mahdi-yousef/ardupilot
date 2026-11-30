@@ -300,7 +300,7 @@ public:
     bool get_vert_pos_rate_D(float &velocity) const;
 
     // write optical flow measurements to EKF
-    void writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, const float heightOverride);
+    void writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, const float heightOverride, const float altMin);
 
     // retrieve latest corrected optical flow samples (used for calibration)
     bool getOptFlowSample(uint32_t& timeStamp_ms, Vector2f& flowRate, Vector2f& bodyRate, Vector2f& losPred) const;
@@ -482,7 +482,8 @@ public:
 #endif  // AP_AHRS_EKF_RESET_ENABLED
 
     // set position, velocity and yaw sources to either 0=primary, 1=secondary, 2=tertiary
-    void set_posvelyaw_source_set(AP_NavEKF_Source::SourceSetSelection source_set_idx);
+    // returns false if the set was not selected
+    bool set_posvelyaw_source_set(AP_NavEKF_Source::SourceSetSelection source_set_idx);
 
     //returns index of active source set used, 0=primary, 1=secondary, 2=tertiary
     uint8_t get_posvelyaw_source_set() const;
@@ -563,6 +564,7 @@ public:
     // trim rotation matrices:
     const Matrix3f& get_rotation_autopilot_body_to_vehicle_body(void) const { return _rotation_autopilot_body_to_vehicle_body; }
     const Matrix3f& get_rotation_vehicle_body_to_autopilot_body(void) const { return _rotation_vehicle_body_to_autopilot_body; }
+    const Quaternion& get_quat_vehicle_body_to_autopilot_body(void) const { return _quat_vehicle_body_to_autopilot_body; }
 
     // Logging functions
     void Log_Write_Home_And_Origin();
@@ -696,9 +698,7 @@ public:
     Vector3f get_vibration(void) const;
 
     // return primary accels
-    const Vector3f &get_accel(void) const {
-        return AP::ins().get_accel(get_primary_accel_index());
-    }
+    const Vector3f &get_accel(void) const;
 
     // return primary accel bias. This should be subtracted from
     // get_accel() vector to get best current body frame accel
@@ -721,6 +721,17 @@ public:
 
     bool get_touchdown_expected(void) const {
         return touchdown_expected;
+    }
+
+    // vehicle code sets this when it knows the vehicle has landed,
+    // even if it is still armed.  Vehicles that do not set it leave
+    // the estimators to use the armed state alone
+    void set_vehicle_landed(bool b) {
+        vehicle_landed = b;
+    }
+
+    bool get_vehicle_landed(void) const {
+        return vehicle_landed;
     }
 
     /*
@@ -879,6 +890,7 @@ private:
 
     Matrix3f _rotation_autopilot_body_to_vehicle_body;
     Matrix3f _rotation_vehicle_body_to_autopilot_body;
+    Quaternion _quat_vehicle_body_to_autopilot_body;
 
     // last time orientation was updated from AHRS_ORIENTATION:
     uint32_t last_orientation_update_ms;
@@ -897,6 +909,7 @@ private:
     uint32_t takeoff_expected_start_ms;
     bool touchdown_expected;    // true if the vehicle is in a state that touchdown might be expected.  Ground effect may be in play.
     uint32_t touchdown_expected_start_ms;
+    bool vehicle_landed;    // true if the vehicle code reports it has landed
 
     /*
      * wind estimation support

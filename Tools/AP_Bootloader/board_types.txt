@@ -364,6 +364,7 @@ AP_HW_YARIV6S                        1233
 AP_HW_YARIV6X                        1234
 AP_HW_YARI_GNSS                      1235
 AP_HW_YARI_RTK_GNSS                  1236
+AP_HW_DAKEFPVF405WING                1237
 
 # FlyingRC
 AP_HW_FLYINGRCH7DPRO                 1242
@@ -374,6 +375,9 @@ AP_HW_KT_FMU_F1                      1250
 
 # IDs 1251-1260 reserved for Simplifly
 AP_HW_SIMPLIFLY_NEO                  1251
+
+AP_HW_LEVIA_H7                       1268
+
 
 AP_HW_GPILOT_P1						 1275
 
@@ -554,6 +558,7 @@ AP_HW_UAV-DEV-AUAV-G4                5234
 AP_HW_UAV-DEV-ETHERNET-H7            5235
 AP_HW_UAV-DEV-FC-PIZERO-H7           5236
 AP_HW_UAV-DEV-M10S-G4                5237
+AP_HW_UAV-DEV-LED-L4                 5238
 
 # IDs 5240-5249 reserved for TM IT-Systemhaus
 AP_HW_TM-SYS-BeastFC                 5240
@@ -667,7 +672,15 @@ AP_HW_PILOTIX                          6120
 # IDs 6130-6139 reserved for Saolah
 AP_HW_Saolah743                      6130
 
+# IDs 6500-6509 reserved for AD SYSTEM (AD-TALON flight controllers)
+AP_HW_AD_TALON_V6                    6500
+AP_HW_AD_TALON_V6_PRO                6501
+AP_HW_AD_TALON_A6                    6502
+
 # IDs 6600-6699 reserved for Eagle Eye Drones
+
+# IDs 6700-6709 reserved for Avian Automata
+AP_HW_AVIANAUTOMATA_305AP            6700
 
 # IDs 6900-6909 reserved for Easy Aerial
 
@@ -716,6 +729,9 @@ AP_HW_TYKHO_TLS7-Wing                7171
 AP_HW_RPI_UAVFC                      7180
 AP_HW_RASPBERRYPI_PICO2              7181
 AP_HW_RASPBERRYPI_LAUREL             7182
+
+# IDs 7190-7199 reserved for AeroStem Technology
+AP_HW_AeroStemH743V1                 7190
 
 # please fill gaps in the above ranges rather than adding past ID #7199
 

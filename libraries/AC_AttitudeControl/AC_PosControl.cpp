@@ -574,9 +574,10 @@ void AC_PosControl::NE_init_controller()
 
     // initialise I terms from lean angles
     _pid_vel_ne_m.reset_filter();
-    // initialise the I term to (_accel_target_ned_mss - _accel_desired_ned_mss)
-    // _accel_desired_ned_mss is zero and can be removed from the equation
-    _pid_vel_ne_m.set_integrator((_accel_target_ned_mss.xy() - _vel_target_ned_ms.xy() * _pid_vel_ne_m.ff()));
+    // initialise the I term to the acceleration not explained by feedforward:
+    // _accel_target_ned_mss less _accel_offset_ned_mss, which NE_update_controller() adds back,
+    // and less the velocity feedforward. _accel_desired_ned_mss is zero here and can be omitted.
+    _pid_vel_ne_m.set_integrator((_accel_target_ned_mss.xy() - _accel_offset_ned_mss.xy() - _vel_target_ned_ms.xy() * _pid_vel_ne_m.ff()));
 
     // initialise ekf xy reset handler
     NE_init_ekf_reset();
@@ -903,7 +904,12 @@ void AC_PosControl::D_init_controller()
     _pos_target_ned_m.z = _pos_estimate_ned_m.z;
     _pos_desired_ned_m.z = _pos_target_ned_m.z - _pos_offset_ned_m.z;
 
-    _vel_target_ned_ms.z = _vel_estimate_ned_ms.z;
+    // scale the target so the velocity PID P and FF terms cancel on the first cycle:
+    //   0 = (target - measurement) * kP + target * kFF, so target = measurement * kP / (kP + kFF)
+    // negative FF is not compensated, and the target is the measurement if kP + kFF is not positive
+    const float kP = _pid_vel_d_m.kP();
+    const float kP_plus_kFF = kP + MAX(_pid_vel_d_m.ff(), 0.0f);
+    _vel_target_ned_ms.z = _vel_estimate_ned_ms.z * (is_positive(kP_plus_kFF) ? kP / kP_plus_kFF : 1.0f);
     _vel_desired_ned_ms.z = _vel_target_ned_ms.z - _vel_offset_ned_ms.z;
 
     // Reset I term of velocity PID

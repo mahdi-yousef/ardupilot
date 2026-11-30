@@ -590,19 +590,39 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
                 super(MonitorQRTLTerrainEntryError, self).__init__(suite)
                 self.max_entry_error = max_entry_error  # metres
                 self.seen_sample = False
+                # consecutive samples over the limit; see need_consecutive
+                self.over = 0
+                # one sample is not enough to fail on: the ramp is set up
+                # on the first controller iteration after the mode
+                # change, so a NAV_CONTROLLER_OUTPUT emitted in the entry
+                # tick itself still carries the pre-ramp target - the
+                # whole Q_RTL_ALT gap - and arrives here if it was still
+                # queued when the hook went in.  A ramp which really
+                # mixed frames biases every sample in the window, not
+                # one, so requiring two in a row costs no sensitivity.
+                self.need_consecutive = 2
 
             def process(self, mav, m):
                 if m.get_type() != 'NAV_CONTROLLER_OUTPUT':
                     return
                 self.seen_sample = True
                 self.progress("QRTL terrain entry: alt_error=%.1f" % m.alt_error)
-                if abs(m.alt_error) > self.max_entry_error:
-                    raise NotAchievedException(
-                        "QRTL target altitude jumped by %.1fm on entry over "
-                        "sloping terrain (max %.1fm); the approach ramp is "
-                        "mixing altitude frames" % (m.alt_error, self.max_entry_error))
+                if abs(m.alt_error) <= self.max_entry_error:
+                    self.over = 0
+                    return
+                self.over += 1
+                if self.over < self.need_consecutive:
+                    return
+                raise NotAchievedException(
+                    "QRTL target altitude jumped by %.1fm on entry over "
+                    "sloping terrain (max %.1fm, %u samples in a row); the "
+                    "approach ramp is mixing altitude frames" %
+                    (m.alt_error, self.max_entry_error, self.over))
 
         self.context_push()
+        # drop whatever is already buffered, so the monitor starts from
+        # messages the vehicle sent after it entered the mode
+        self.drain_mav()
         monitor = MonitorQRTLTerrainEntryError(self)
         self.install_message_hook_context(monitor)
         self.delay_sim_time(5, reason="sample QRTL entry altitude error")
@@ -708,6 +728,83 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.wait_disarmed()
         self.reboot_sitl()  # far from home
 
+    def QAUTOTUNEYawRepoint(self):
+        '''check QAutoTune survives a slow position-hold yaw re-point'''
+        # beyond 5m of drift position hold commands a yaw re-point; the
+        # low yaw acceleration here makes its traverse outlast the
+        # failed-to-level timeout while staying under the rate-based
+        # deferral threshold
+        self.set_parameters({
+            "Q_A_ACC_Y_MAX": 5,
+            "Q_AUTOTUNE_AXES": 3,  # roll and pitch only
+            # adjust tune so QAUTOTUNE can cope:
+            "Q_AUTOTUNE_AGGR": 0.1,
+            "Q_AUTOTUNE_MIN_D": 0.0004,
+            "Q_A_RAT_RLL_P": 0.15,
+            "Q_A_RAT_RLL_I": 0.25,
+            "Q_A_RAT_RLL_D": 0.002,
+            "Q_A_RAT_PIT_P": 0.15,
+            "Q_A_RAT_PIT_I": 0.25,
+            "Q_A_RAT_PIT_D": 0.002,
+            "Q_A_RAT_YAW_P": 0.18,
+            "Q_A_RAT_YAW_I": 0.018,
+            "Q_A_ANG_RLL_P": 4.5,
+            "Q_A_ANG_PIT_P": 4.5,
+        })
+
+        self.takeoff(15, mode='GUIDED')
+        self.hover()
+        self.change_mode("QLOITER")
+
+        # record how far the vehicle drifts and yaws away from where
+        # autotune starts, so the test fails if the re-point it exists
+        # for stops happening, rather than passing without exercising it
+        start_pos = self.assert_receive_message('GLOBAL_POSITION_INT')
+        start_yaw = math.degrees(self.assert_receive_message('ATTITUDE').yaw)
+        extremes = {"drift": 0.0, "yaw_change": 0.0}
+
+        def record_extremes(mav, m):
+            t = m.get_type()
+            if t == 'GLOBAL_POSITION_INT':
+                extremes["drift"] = max(extremes["drift"], self.get_distance_int(start_pos, m))
+            elif t == 'ATTITUDE':
+                change = abs((math.degrees(m.yaw) - start_yaw + 180) % 360 - 180)
+                extremes["yaw_change"] = max(extremes["yaw_change"], change)
+
+        self.context_push()
+        self.install_message_hook_context(record_extremes)
+        tstart = self.get_sim_time()
+        self.context_collect('STATUSTEXT')
+        self.change_mode("QAUTOTUNE")
+        self.wait_text(
+            "AutoTune: (Success|Failed to level).*",
+            timeout=5000,
+            check_context=True,
+            regex=True,
+        )
+        self.context_pop()
+        self.progress("drifted up to %.1fm and yawed up to %.0fdeg from the start" %
+                      (extremes["drift"], extremes["yaw_change"]))
+        if self.re_match.group(1) != "Success":
+            raise NotAchievedException("autotune did not succeed")
+        # position hold only re-points beyond 5m of drift, and then by
+        # at least 90deg while tuning pitch (seen: 11.2m, 140deg)
+        if extremes["drift"] < 5:
+            raise NotAchievedException("only drifted %.1fm; no yaw re-point was exercised" %
+                                       extremes["drift"])
+        if extremes["yaw_change"] < 90:
+            raise NotAchievedException("only yawed %.0fdeg; no large yaw re-point was exercised" %
+                                       extremes["yaw_change"])
+        self.progress("AUTOTUNE OK (%u seconds)" % (self.get_sim_time() - tstart))
+
+        # leave QAUTOTUNE before disarming so the tuned gains are not saved
+        self.change_mode("QLOITER")
+        self.disarm_vehicle(force=True)
+        self.reboot_sitl()  # may have drifted far from home
+
+    def hover(self, hover_throttle=1500):
+        self.set_rc(3, hover_throttle)
+
     def takeoff(self, height, mode, timeout=30):
         """climb to specified height and set throttle to 1500"""
         self.set_current_waypoint(0, check_afterwards=False)
@@ -754,9 +851,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         """Wait for level flight."""
         tstart = self.get_sim_time()
         self.progress("Waiting for level flight")
-        self.set_rc(1, 1500)
-        self.set_rc(2, 1500)
-        self.set_rc(4, 1500)
+        self.set_rc_from_map({1: 1500, 2: 1500, 4: 1500})
         while self.get_sim_time_cached() < tstart + timeout:
             m = self.assert_receive_message('ATTITUDE')
             roll = math.degrees(m.roll)
@@ -1373,7 +1468,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.wait_location(loc, timeout=120, accuracy=100, height_accuracy=None)
         self.progress("Triggering failsafe")
         self.set_parameter('BATT_LOW_VOLT', 50)
-        self.wait_mode(25)  # LoiterAltQLand
+        self.wait_mode("LOITERALTQLAND")
         self.drain_mav()
         m = self.assert_receive_message('POSITION_TARGET_GLOBAL_INT', very_verbose=True)
         q_rtl_alt = self.get_parameter('Q_RTL_ALT')
@@ -1435,7 +1530,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
 
         self.progress("Triggering failsafe")
         self.set_parameter('BATT_LOW_VOLT', 50)
-        self.wait_mode(25)  # LoiterAltQLand
+        self.wait_mode("LOITERALTQLAND")
         terrain_alt = self.get_terrain_height(verbose=True)
         self.drain_mav()
         m = self.assert_receive_message('POSITION_TARGET_GLOBAL_INT', very_verbose=True)
@@ -3277,8 +3372,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.wait_ready_to_arm()
 
         self.start_subtest("Should not be able to arm with mid-stick throttle")
-        self.set_rc(3, 1500)
-        self.set_rc(4, 2000)
+        self.set_rc_from_map({3: 1500, 4: 2000})
         w = vehicle_test_suite.WaitAndMaintainDisarmed(self, minimum_duration=10)
         w.run()
         self.set_rc(4, 1500)
@@ -3286,8 +3380,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
 
         self.clear_parameter_bit("RC_OPTIONS", 5)
         self.start_subtest("Should be able to arm with mid-stick throttle")
-        self.set_rc(3, 1500)
-        self.set_rc(4, 2000)
+        self.set_rc_from_map({3: 1500, 4: 2000})
         self.wait_armed()
         self.set_rc(4, 1500)
         self.disarm_vehicle()
@@ -3489,10 +3582,20 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.wait_statustext('Land complete', timeout=600)
         self.wait_disarmed(timeout=120) # give quadplane a long time to land
 
+        # A CMTC climb can be ended by quading taking over instead of
+        # running to its STOP/Done pair - the waits above accept either
+        # ending - so each climb quading took over is one fewer STOP/Done
+        # to expect.  Which ending each climb gets is the emergent
+        # behaviour this test says above that it does not police.  Count
+        # the climbs started as before, and discount the endings by the
+        # ones which were overridden.
+        overridden = self.statustext_count_in_collections("TerrAvoid: Quading overrides CMTC")
+        self.progress("CMTC climbs taken over by quading: %u" % overridden)
+
         for (text, count) in [
                 ("TerrAvoid: CMTC loiter", 4),
-                ("TerrAvoid: CMTC STOP", 4),
-                ("TerrAvoid: CMTC Done", 4),
+                ("TerrAvoid: CMTC STOP", max(0, 4 - overridden)),
+                ("TerrAvoid: CMTC Done", max(0, 4 - overridden)),
                 ("TerrAvoid: Quading started", 1),
                 ("TerrAvoid: Quading DONE", 1),
                 ("TerrAvoid: terrain Ok", 1),
@@ -4061,6 +4164,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             24: "Thermal",
             25: "Loiter to QLand",
             26: "Autoland",
+            27: "Glide",
         }
         initialising = self.get_mode_from_mode_mapping("INITIALISING")
         self.assert_available_modes(expected_modes, not_user_selectable=[initialising])
@@ -4241,10 +4345,31 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
         self.set_parameters({name: value * 0.1 for name, value in yaw_gains.items()})
         self.set_rc(4, 2000)
         tstart = self.get_sim_time()
+        skipped_for_skew = 0
         while True:
             if self.get_sim_time_cached() - tstart > 60:
-                raise NotAchievedException("Did not get a yaw target well ahead of the vehicle's yaw")
+                raise NotAchievedException(
+                    "Did not get a yaw target well ahead of the vehicle's yaw "
+                    "(%u frame(s) skipped as not simultaneous)" % skipped_for_skew)
             frame = self.get_messages_frame(['HIGH_LATENCY2', 'ATTITUDE_TARGET', 'ATTITUDE'], timeout=10)
+            # the yaw target is slewing hard here by design, so the two
+            # samples have to be simultaneous for the comparison below to
+            # mean anything.  get_messages_frame polls in the order given,
+            # so HIGH_LATENCY2 is sampled first and reads low by the gap
+            # times the slew rate - which on a loaded machine is degrees,
+            # on top of the 0-2 degrees this field loses to its deg/2
+            # truncation.  Both fields are AP_HAL::millis().  The budget
+            # comes out of the 5 degree tolerance below: truncation can
+            # take 2 of it, leaving 3 for the skew, and the target has been
+            # measured slewing at up to 76 deg/s - so 20ms, which costs 2
+            # degrees even at 100 deg/s.  Simultaneous frames are the
+            # normal case; on an idle machine the gap measures 0ms.
+            skew_ms = abs(frame['HIGH_LATENCY2'].timestamp -
+                          frame['ATTITUDE_TARGET'].time_boot_ms)
+            if skew_ms > 20:
+                self.progress("frame samples %ums apart; not comparable" % skew_ms)
+                skipped_for_skew += 1
+                continue
             target_yaw = math.degrees(quaternion.Quaternion(frame['ATTITUDE_TARGET'].q).euler[2]) % 360
             yaw = math.degrees(frame['ATTITUDE'].yaw) % 360
             # yaw targets beyond 180 degrees are negative in the
@@ -4647,6 +4772,7 @@ class AutoTestQuadPlane(vehicle_test_suite.TestSuite):
             # first, on a fresh SITL: straight after PilotYaw it failed to level 5 times in 10
             # (PR #33628 fixes the underlying AutoTune level-timeout race)
             self.QAUTOTUNE,
+            self.QAUTOTUNEYawRepoint,
             self.AHRSSwitchBackendResets,
             self.PilotYaw,
             self.TestLogDownloadWrap,

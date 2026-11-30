@@ -9,7 +9,9 @@ from waflib.TaskGen import before_method, after_method, feature
 import os.path, os
 from pathlib import Path
 from collections import OrderedDict
+import re
 import subprocess
+import sys
 
 SOURCE_EXTS = [
     '*.S',
@@ -305,10 +307,37 @@ class upload_fw_blueos(Task.Task):
     def keyword(self):
           return "Uploading to BlueOS"
 
+def _cygwin_path(path, mode):
+    if not sys.platform.startswith('cygwin'):
+        return path
+    return subprocess.check_output(['cygpath', mode, path], text=True).strip()
+
+def host_path(path):
+    '''path reported by the toolchain, as seen by Cygwin Python'''
+    return _cygwin_path(path, '-u')
+
+def tool_path(path):
+    '''path to pass to the toolchain, which is a native Windows build on Cygwin'''
+    return _cygwin_path(path, '-m')
+
+# a Windows path in a linker map, which may contain spaces
+_MAP_DRIVE_PATH = re.compile(r'(?<!\S)[A-Za-z]:[\\/]')
+
+def _map_archive(line, end):
+    '''archive path ending at end in a linker map line'''
+    start = line.rfind(' ', 0, end) + 1
+    drives = list(_MAP_DRIVE_PATH.finditer(line, 0, end))
+    if drives and drives[-1].start() < start:
+        start = drives[-1].start()
+    return line[start:end]
+
 class check_elf_symbols(Task.Task):
     # Recheck an unchanged binary when the symbol policy or inspection tool changes.
     vars = ['SYMBOLS_BLACKLIST', 'CHECK_MALLOC_WRAPPING', 'CHECK_SYMBOLS',
-            'vehicle_binary', 'SIM_ENABLED', 'LINKFLAGS', 'DEST_OS', 'NM']
+            'vehicle_binary', 'ALLOW_NONFLIGHT_SYMBOLS', 'SIM_ENABLED',
+            'LINKFLAGS', 'DEST_OS', 'NM',
+            'PICOLIBC', 'PICOLIBC_LIB', 'PICOLIBC_MAP_PATH', 'PICOLIBC_MODE', 'NEWLIB_LIBM',
+            'TOOLCHAIN']
     color='CYAN'
     def keyword(self):
         return "checking symbols"
@@ -323,7 +352,10 @@ class check_elf_symbols(Task.Task):
         # depend on the optional C++ exception/new checking.
         check_cxx = self.env.CHECK_SYMBOLS and self.env.vehicle_binary and not self.env.SIM_ENABLED
         check_malloc = self.env.CHECK_MALLOC_WRAPPING and self.env.vehicle_binary
-        if not (check_cxx or check_malloc or self.env.SYMBOLS_BLACKLIST):
+        check_blacklist = (self.env.SYMBOLS_BLACKLIST and self.env.vehicle_binary and
+                           not self.env.ALLOW_NONFLIGHT_SYMBOLS and not self.env.SIM_ENABLED)
+        check_picolibc = self.env.PICOLIBC and self.env.TOOLCHAIN != 'emscripten'
+        if not (check_cxx or check_malloc or check_blacklist or check_picolibc):
             return
 
         nmout = subprocess.check_output(self.env.NM + ['-C', elfpath], text=True)
@@ -345,10 +377,71 @@ class check_elf_symbols(Task.Task):
             if symbol_type in ('b', 'd', 'g', 'r', 's'):
                 continue
             name = symbol.split('@', 1)[0].split('.', 1)[0]
-            if name in self.env.SYMBOLS_BLACKLIST:
+            if check_blacklist and name in self.env.SYMBOLS_BLACKLIST:
                 raise Errors.WafError("Disallowed unwrapped symbol in %s: %s" % (elfpath, symbol))
 
+        if self.env.PICOLIBC_MODE == 'chibios':
+            map_path = self.env.PICOLIBC_MAP_PATH
+            if not map_path:
+                map_path = os.path.join(os.path.dirname(os.path.dirname(elfpath)), 'Linker.map')
+            with open(map_path, 'r', encoding='utf-8', errors='replace') as map_file:
+                map_contents = map_file.read()
+            picolibc_archive = os.path.realpath(self.env.PICOLIBC_LIB)
+            forbidden_archives = (
+                'libc_nano.a', 'libm_nano.a', 'libnosys.a',
+                'libstdc++.a',
+            )
+            for archive in forbidden_archives:
+                # Linker scripts name archives in section patterns. An archive
+                # contributed code only when the map names one of its members.
+                if archive + '(' in map_contents:
+                    raise Errors.WafError("Forbidden toolchain archive in %s: %s" % (map_path, archive))
+            found_picolibc = False
+            archive_paths = {}
+
+            def archive_path(line, end):
+                archive = _map_archive(line, end)
+                if archive not in archive_paths:
+                    archive_paths[archive] = os.path.realpath(host_path(archive))
+                return archive_paths[archive]
+
+            for line in map_contents.splitlines():
+                libm_start = line.find('libm.a(')
+                if libm_start != -1:
+                    archive = archive_path(line, libm_start + len('libm.a'))
+                    if not self.env.NEWLIB_LIBM or archive != os.path.realpath(self.env.NEWLIB_LIBM):
+                        raise Errors.WafError("Unexpected libm archive in %s: %s" % (map_path, archive))
+                libc_start = line.find('libc.a(')
+                if libc_start == -1:
+                    continue
+                archive = archive_path(line, libc_start + len('libc.a'))
+                if archive != picolibc_archive:
+                    raise Errors.WafError("Unexpected libc archive in %s: %s" % (map_path, archive))
+                found_picolibc = True
+            if not found_picolibc:
+                raise Errors.WafError("Picolibc archive missing from %s" % map_path)
+
         defined_functions = {name for name, kind in symbols if kind in ('T', 't')}
+        if self.env.PICOLIBC_MODE == 'sitl' and check_picolibc:
+            symbol_prefix = '_' if self.env.DEST_OS == 'darwin' else ''
+            parser_pairs = {
+                'atof': 'ap_picolibc_atof',
+                'strtod': 'ap_picolibc_strtod',
+                'strtof': 'ap_picolibc_strtof',
+            }
+            names = {name.split('@', 1)[0] for name, _ in symbols}
+            required = set()
+            for public, implementation in parser_pairs.items():
+                # key this on the public symbol: picolibc's atof calls its
+                # strtod, so that implementation can arrive while the public
+                # alias, which nothing referenced, was dropped by the linker
+                public_name = symbol_prefix + public
+                if public_name in names:
+                    required.update({public_name, symbol_prefix + implementation})
+            missing = required - defined_functions
+            if missing:
+                raise Errors.WafError("Missing Picolibc SITL symbols in %s: %s" %
+                                      (elfpath, ', '.join(sorted(missing))))
         if check_malloc and self.env.DEST_OS == 'darwin':
             # no --wrap on Darwin; AP_Common defines malloc in the executable
             if '_malloc' not in defined_functions:
@@ -368,17 +461,24 @@ class check_elf_symbols(Task.Task):
             if uses_malloc and '__wrap_malloc' not in defined_functions:
                 raise Errors.WafError("Missing defined zero-filling __wrap_malloc in %s" % elfpath)
 
+        cxx_blacklist = []
+        if (self.env.PICOLIBC_MODE == 'chibios' and
+                self.env.vehicle_binary and not self.env.ALLOW_NONFLIGHT_SYMBOLS and
+                not self.env.SIM_ENABLED):
+            # libstdc++ error helpers end in abort and may pull newlib
+            # diagnostics into an otherwise Picolibc-only binary.
+            cxx_blacklist.append('std::__throw_')
         if check_cxx:
-            # Use substring matching to catch all exception helpers and the
-            # throwing new overloads, while allowing std::nothrow overloads.
-            blacklist = ['std::__throw',
-                         'operator new[](unsigned int)',
-                         'operator new[](unsigned long)',
-                         'operator new(unsigned int)',
-                         'operator new(unsigned long)']
-            for b in blacklist:
-                if b in nmout:
-                    raise Errors.WafError("Disallowed symbol in %s: %s" % (elfpath, b))
+            # Reject throwing new overloads while allowing std::nothrow.
+            cxx_blacklist += ['operator new[](unsigned int)',
+                              'operator new[](unsigned long)',
+                              'operator new(unsigned int)',
+                              'operator new(unsigned long)']
+        # Prefix/substring matching covers every __throw helper supplied by
+        # current or future libstdc++ versions.
+        for symbol in cxx_blacklist:
+            if symbol in nmout:
+                raise Errors.WafError("Disallowed symbol in %s: %s" % (elfpath, symbol))
 
 @feature('post_link')
 @after_method('process_source')
@@ -388,7 +488,20 @@ def post_link(self):
     '''
     link_output = self.link_task.outputs[0]
 
+    map_path = None
+    if self.env.BOARD_CLASS == 'ChibiOS':
+        map_path = link_output.abspath() + '.map'
+        map_prefix = '-Wl,-Map,Linker.map,'
+        self.link_task.env = self.link_task.env.derive()
+        self.link_task.env.LINKFLAGS = [
+            flag.replace(map_prefix, '-Wl,-Map,%s,' % tool_path(map_path))
+            for flag in self.link_task.env.LINKFLAGS
+        ]
+
     check_elf_task = self.create_task('check_elf_symbols', src=link_output)
+    if map_path is not None:
+        check_elf_task.env = check_elf_task.env.derive()
+        check_elf_task.env.PICOLIBC_MAP_PATH = map_path
     check_elf_task.set_run_after(self.link_task)
     if self.bld.options.upload_blueos and self.env["BOARD_CLASS"] == "LINUX":
         _upload_task = self.create_task('upload_fw_blueos', src=link_output)
@@ -402,6 +515,7 @@ def ap_program(bld,
                program_name=None,
                vehicle_binary=True,
                ap_build_type=None,
+               allow_nonflight_symbols=False,
                **kw):
     if 'target' in kw:
         bld.fatal('Do not pass target for program')
@@ -442,6 +556,7 @@ def ap_program(bld,
     )
 
     tg.env.vehicle_binary = vehicle_binary
+    tg.env.ALLOW_NONFLIGHT_SYMBOLS = allow_nonflight_symbols
 
     if 'use' in kw and bld.env.STATIC_LINKING:
         # ensure we link against vehicle library

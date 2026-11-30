@@ -107,6 +107,10 @@ public:
     // Retrieves the estimated global location including configured positional offsets and velocity of the target,  (for LUA bindings).
     bool get_target_location_and_velocity_ofs(Location &loc, Vector3f &vel_ned);
 
+    // Retrieves the estimated global location including configured positional offsets,
+    // in the FOLL_ALT_TYPE frame, with the matching velocity and acceleration (NED, m/s, m/s/s).
+    bool get_target_location_vel_accel_ofs(Location &loc, Vector3f &vel_ned_ms, Vector3f &accel_ned_mss);
+
     // Retrieves the estimated target heading in degrees (0° = North, 90° = East) for LUA bindings.
     bool get_target_heading_deg(float &heading);
 
@@ -178,7 +182,10 @@ private:
 
     // Checks whether the current estimate should be reset based on position and velocity errors.
     bool estimate_error_too_large() const;
-    
+
+    // Projects the last received target position and velocity forward by dt seconds at constant acceleration.
+    void project_target(float dt, Vector3f &delta_pos_m, Vector3f &delta_vel_ms) const;
+
     // Calculates max velocity change under trapezoidal or triangular acceleration profile (jerk-limited).
     float calc_max_velocity_change(float accel_max, float jerk_max, float timeout_sec) const;
 

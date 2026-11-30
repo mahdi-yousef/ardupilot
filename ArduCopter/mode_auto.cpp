@@ -462,7 +462,7 @@ void ModeAuto::takeoff_start(const Location& dest_loc)
 }
 
 // wp_start - initialises waypoint controller to implement flying to a particular destination
-bool ModeAuto::wp_start(const Location& dest_loc)
+bool ModeAuto::wp_start(const Location& dest_loc, float arc_rad)
 {
     // init wpnav and set origin if transitioning from takeoff
     if (!wp_nav->is_active()) {
@@ -485,7 +485,7 @@ bool ModeAuto::wp_start(const Location& dest_loc)
         }
     }
 
-    if (!wp_nav->set_wp_destination_loc(dest_loc)) {
+    if (!wp_nav->set_wp_destination_loc(dest_loc, arc_rad)) {
         return false;
     }
 
@@ -862,18 +862,20 @@ bool ModeAuto::start_command(const AP_Mission::Mission_Command& cmd)
 
     case MAV_CMD_DO_SET_ROI_LOCATION:       // 195
     case MAV_CMD_DO_SET_ROI_NONE:           // 197
+#if AP_MISSION_MAV_CMD_DO_SET_ROI_ENABLED
     case MAV_CMD_DO_SET_ROI:                // 201
+#endif  // AP_MISSION_MAV_CMD_DO_SET_ROI_ENABLED
         // point the copter and camera at a region of interest (ROI)
         // ROI_NONE can be handled by the regular ROI handler because lat, lon, alt are always zero
         do_roi(cmd);
         break;
 
-#if HAL_MOUNT_ENABLED
+#if HAL_MOUNT_ENABLED && AP_MISSION_MAV_CMD_DO_MOUNT_CONTROL_ENABLED
     case MAV_CMD_DO_MOUNT_CONTROL:          // 205
         // point the camera to a specified angle
         do_mount_control(cmd);
         break;
-#endif
+#endif  // HAL_MOUNT_ENABLED && AP_MISSION_MAV_CMD_DO_MOUNT_CONTROL_ENABLED
 
 #if AC_NAV_GUIDED
     case MAV_CMD_DO_GUIDED_LIMITS:                      // 220  accept guided mode limits
@@ -958,18 +960,18 @@ float ModeAuto::wp_bearing_deg() const
     return degrees(wp_nav->get_wp_bearing_to_destination_rad());
 }
 
-bool ModeAuto::get_wp(Location& destination) const
+bool ModeAuto::get_nav_target(NavTarget& target) const
 {
     switch (_mode) {
     case SubMode::NAV_GUIDED:
-        return copter.mode_guided.get_wp(destination);
+        return copter.mode_guided.get_nav_target(target);
     case SubMode::WP:
     case SubMode::CIRCLE_MOVE_TO_EDGE:
     case SubMode::CIRCLE:
         // the orbit and the move-to-edge leg are wp_nav legs like WP
-        return wp_nav->get_oa_wp_destination(destination);
+        return get_wpnav_target(target, true);
     case SubMode::RTL:
-        return copter.mode_rtl.get_wp(destination);
+        return copter.mode_rtl.get_nav_target(target);
     default:
         return false;
     }
@@ -1082,10 +1084,12 @@ bool ModeAuto::verify_command(const AP_Mission::Mission_Command& cmd)
     case MAV_CMD_DO_SET_HOME:
     case MAV_CMD_DO_SET_ROI_LOCATION:
     case MAV_CMD_DO_SET_ROI_NONE:
+#if AP_MISSION_MAV_CMD_DO_SET_ROI_ENABLED
     case MAV_CMD_DO_SET_ROI:
-#if HAL_MOUNT_ENABLED
+#endif  // AP_MISSION_MAV_CMD_DO_SET_ROI_ENABLED
+#if HAL_MOUNT_ENABLED && AP_MISSION_MAV_CMD_DO_MOUNT_CONTROL_ENABLED
     case MAV_CMD_DO_MOUNT_CONTROL:
-#endif
+#endif  // HAL_MOUNT_ENABLED && AP_MISSION_MAV_CMD_DO_MOUNT_CONTROL_ENABLED
 #if AC_NAV_GUIDED
     case MAV_CMD_DO_GUIDED_LIMITS:
 #endif
@@ -1438,6 +1442,7 @@ void PayloadPlace::run()
         break;
 
     case State::Release:
+        release_time_ms = now_ms;
         // Reinitialise vertical position controller to remove discontinuity due to touch down of payload
         pos_control->D_init_controller_no_descent();
 #if AP_GRIPPER_ENABLED
@@ -1464,7 +1469,7 @@ void PayloadPlace::run()
 
     case State::Delay:
         // If we get here we have finished releasing the gripper
-        if (now_ms - place_start_time_ms < placed_check_duration_ms + g2.pldp_delay_s * 1000.0) {
+        if (now_ms - release_time_ms < g2.pldp_delay_s * 1000.0) {
             break;
         }
         FALLTHROUGH;
@@ -1592,7 +1597,8 @@ void ModeAuto::do_nav_wp(const AP_Mission::Mission_Command& cmd)
 
     // get waypoint's location from command and send to wp_nav
     Location target_loc;
-    if (!get_loc_from_cmd(cmd, default_loc, target_loc) || !wp_start(target_loc)) {
+    const float arc_rad = (cmd.id == MAV_CMD_NAV_ARC_WAYPOINT) ? cmd.get_arc_angle_rad() : 0.0f;
+    if (!get_loc_from_cmd(cmd, default_loc, target_loc) || !wp_start(target_loc, arc_rad)) {
         // failure to get the location or set next destination can only be because of missing terrain data or unhealthy rangefinder
         copter.failsafe_terrain_on_event();
         return;

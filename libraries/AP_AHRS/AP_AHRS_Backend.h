@@ -23,7 +23,6 @@
 #include <AP_Math/AP_Math.h>
 #include <inttypes.h>
 #include <AP_Airspeed/AP_Airspeed.h>
-#include <AP_InertialSensor/AP_InertialSensor.h>
 #include <AP_Common/Location.h>
 #include <AP_NavEKF/AP_NavEKF_Source.h>
 #include <AP_NavEKF/AP_Nav_Common.h>
@@ -113,6 +112,14 @@ public:
         bool get_quaternion(Quaternion &quat) const {
             quat = quaternion;
             return attitude_valid;
+        }
+
+        // fill the euler angles and rotation matrix from the
+        // quaternion; backends call this after setting quaternion
+        // rather than supplying those representations themselves
+        void derive_attitude_from_quaternion(void) {
+            quaternion.to_euler(roll_rad, pitch_rad, yaw_rad);
+            quaternion.rotation_matrix(dcm_matrix);
         }
 
         Vector3f gyro_estimate;

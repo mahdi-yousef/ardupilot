@@ -1405,6 +1405,7 @@ enum LogMessages : uint8_t {
     LOG_RCOUT3_MSG,
     LOG_IDS_FROM_FENCE,
     LOG_IDS_FROM_HAL,
+    LOG_IDS_FROM_ESC_TELEM_EXTENDED,
     LOG_HTRQ_MSG,
     LOG_HRLS_MSG,
 

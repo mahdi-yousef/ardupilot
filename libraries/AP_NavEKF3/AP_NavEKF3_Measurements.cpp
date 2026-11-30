@@ -126,12 +126,9 @@ void NavEKF3_core::writeBodyFrameOdom(float quality, const Vector3f &delPos, con
         return;
     }
 
-    // subtract delay from timestamp
-    timeStamp_ms -= delay_ms;
-
     bodyOdm.dataNew.body_offset = posOffset.toftype();
     bodyOdm.dataNew.vel = delPos.toftype() * (1.0/delTime);
-    bodyOdm.dataNew.time_ms = timeStamp_ms;
+    bodyOdm.dataNew.time_ms = timeStamp_ms - delay_ms;
     bodyOdm.dataNew.angRate = (delAng * (1.0/delTime)).toftype();
     bodyOdm.measTime_ms = timeStamp_ms;
 
@@ -174,7 +171,7 @@ void NavEKF3_core::writeWheelOdom(float delAng, float delTime, uint32_t timeStam
 #if EK3_FEATURE_OPTFLOW_FUSION
 // write the raw optical flow measurements
 // this needs to be called externally.
-void NavEKF3_core::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride)
+void NavEKF3_core::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride, float altMin)
 {
     // limit update rate to maximum allowed by sensor buffers
     if ((imuSampleTime_ms - flowMeaTime_ms) < frontend->sensorIntervalMin_ms) {
@@ -225,6 +222,8 @@ void NavEKF3_core::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f
         ofDataNew.body_offset = posOffset.toftype();
         // write the flow sensor height override
         ofDataNew.heightOverride = heightOverride;
+        // write the altitude above terrain below which the flow sensor cannot focus
+        ofDataNew.altMin = altMin;
         // write flow rate measurements corrected for body rates
         ofDataNew.flowRadXYcomp.x = ofDataNew.flowRadXY.x + ofDataNew.bodyRadXYZ.x;
         ofDataNew.flowRadXYcomp.y = ofDataNew.flowRadXY.y + ofDataNew.bodyRadXYZ.y;
@@ -294,6 +293,8 @@ void NavEKF3_core::tryChangeCompass(uint8_t mag_index)
         magFieldLearned = false;
         // reset body mag variances on next CovariancePrediction
         needMagBodyVarReset = true;
+        // clear the learned magnetic field
+        learnedMagField.clear();
         return;
     }
 }
@@ -348,6 +349,8 @@ void NavEKF3_core::readMagData()
             stateStruct.body_magfield.zero();
             // clear the measurement buffer
             storedMag.reset();
+            // clear the learned magnetic field
+            learnedMagField.clear();
 
             // reset body mag variances on next
             // CovariancePrediction. This copes with possible errors
@@ -1219,12 +1222,9 @@ void NavEKF3_core::update_mag_selection(void)
     const auto &compass = dal.compass();
 
     if (frontend->_affinity & EKF_AFFINITY_MAG) {
-        if (core_index < compass.get_count() &&
-            compass.healthy(core_index) &&
-            compass.use_for_yaw(core_index)) {
-            // use core_index compass if it is healthy
-            magSelectIndex = core_index;
-        }
+        // try to use the core_index compass
+        // tryChangeCompass performs required health and sanity checks
+        tryChangeCompass(core_index);
     } else {
         // if we are not armed, use the primary compass (if it is healthy)
         const uint8_t primary_compass = compass.get_first_usable();

@@ -309,6 +309,30 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         }, check_context=True, very_verbose=True)
         self.context_pop()
 
+        self.start_subtest("Reject non-finite parameter values with current value")
+        param_name = "SIM_ACC1_RND"
+        current_value = self.get_parameter(param_name)
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.context_push()
+            self.context_collect('PARAM_ERROR')
+            self.send_set_parameter_direct(param_name, value)
+            self.assert_received_message_field_values('PARAM_ERROR', {
+                "target_system": 250,
+                "target_component": 250,
+                "param_id": param_name,
+                "param_index": -1,
+                "error": mavutil.mavlink.MAV_PARAM_ERROR_VALUE_OUT_OF_RANGE,
+            }, check_context=True, very_verbose=True)
+            reply = self.assert_receive_message(
+                'PARAM_VALUE',
+                condition="PARAM_VALUE.param_id == '%s'" % param_name,
+            )
+            self.assert_message_field_values(reply, {
+                "param_value": current_value,
+            })
+            self.context_pop()
+            self.assert_parameter_value(param_name, current_value)
+
     def Sprayer(self):
         """Test sprayer functionality."""
         rc_ch = 5
@@ -412,8 +436,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         self.wait_ready_to_arm()
         self.arm_vehicle()
 
-        self.set_rc(3, 2000)
-        self.set_rc(1, 1000)
+        self.set_rc_from_map({3: 2000, 1: 1000})
 
         tstart = self.get_sim_time()
         while self.get_sim_time_cached() - tstart < timeout:
@@ -423,8 +446,7 @@ class AutoTestRover(vehicle_test_suite.TestSuite):
         # centre the sticks and let the rover coast to a stop before we
         # finish.  Disarming stops the motors but not the vehicle, and
         # the next test is entitled to start from rest.
-        self.set_rc(3, 1500)
-        self.set_rc(1, 1500)
+        self.set_rc_from_map({3: 1500, 1: 1500})
         self.disarm_vehicle()
         self.wait_groundspeed(0, 0.2, minimum_duration=1)
 
@@ -834,8 +856,7 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.set_rc(8, mapping[1])
         self.wait_mode('ACRO')
 
-        self.set_rc(9, 1000)
-        self.set_rc(10, 1000)
+        self.set_rc_from_map({9: 1000, 10: 1000})
         self.set_parameters({
             "RC9_OPTION": 53, # steering
             "RC10_OPTION": 54, # hold
@@ -846,8 +867,7 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.wait_mode("HOLD")
 
         # reset both switches - should go back to ACRO
-        self.set_rc(9, 1000)
-        self.set_rc(10, 1000)
+        self.set_rc_from_map({9: 1000, 10: 1000})
         self.wait_mode("ACRO")
 
         self.set_rc(9, 1900)
@@ -1451,10 +1471,10 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.set_parameter('FS_ACTION', 0)  # do nothing when radio fails
         self.set_rc(throttle_ch, 900)  # RC fail
         self.reboot_sitl()
-        self.wait_mode(1)
+        self.wait_mode("ACRO")
         self.progress("Make sure we stay in this mode")
         self.delay_sim_time(5, reason="mode persistence check")
-        self.wait_mode(1)
+        self.wait_mode("ACRO")
         # now change modes with a switch:
         self.set_rc(throttle_ch, 1100)
         self.delay_sim_time(3, reason="RC throttle to register")
@@ -4962,7 +4982,7 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
                                       target_system=target_system,
                                       target_component=target_component)
         # FIXME: we don't get within WP_RADIUS of our target?!
-        self.wait_location(target_loc, timeout=300, accuracy=15)
+        self.wait_location(target_loc, height_accuracy=None, timeout=300, accuracy=15)
         self.do_RTL(timeout=300)
         self.disarm_vehicle()
 
@@ -4990,7 +5010,7 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
                                       target_system=target_system,
                                       target_component=target_component)
         # FIXME: we don't get within WP_RADIUS of our target?!
-        self.wait_location(target_loc, timeout=300, accuracy=15)
+        self.wait_location(target_loc, height_accuracy=None, timeout=300, accuracy=15)
         self.do_RTL(timeout=300)
         self.disarm_vehicle()
 
@@ -5017,7 +5037,7 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.arm_vehicle()
         target_loc = Location(40.071260, -105.227000, 1584, AltFrame.ABSOLUTE)
         # target_loc is copied from the mission file
-        self.wait_location(target_loc, timeout=300)
+        self.wait_location(target_loc, height_accuracy=None, timeout=300)
         # mission has RTL as last item
         self.wait_distance_to_home(3, 7, timeout=300)
         self.disarm_vehicle()
@@ -5528,19 +5548,15 @@ Brakes have negligible effect (with=%0.2fm without=%0.2fm delta=%0.2fm)
         self.arm_vehicle()
         self.progress("get a known heading to avoid worrying about wrap")
         # this is steering-type-two-paddles
-        self.set_rc(1, 1400)
-        self.set_rc(3, 1500)
+        self.set_rc_from_map({1: 1400, 3: 1500})
         self.wait_heading(90)
         self.progress("straighten up")
-        self.set_rc(1, 1500)
-        self.set_rc(3, 1500)
+        self.set_rc_from_map({1: 1500, 3: 1500})
         self.progress("steer one way")
-        self.set_rc(1, 1600)
-        self.set_rc(3, 1400)
+        self.set_rc_from_map({1: 1600, 3: 1400})
         self.wait_heading(120)
         self.progress("steer the other")
-        self.set_rc(1, 1400)
-        self.set_rc(3, 1600)
+        self.set_rc_from_map({1: 1400, 3: 1600})
         self.wait_heading(60)
         self.zero_throttle()
         self.disarm_vehicle()
@@ -7040,16 +7056,41 @@ return update()
                 position = self.assert_receive_message('GLOBAL_POSITION_INT')
                 for source, expected in ((254, 0), (0xFFFFFFFE, 1)):
                     peer.mav.srcSystem = source
+                    # keep feeding the estimate and watch FOLL_HAVE as we go:
+                    # have_target() becomes true some way into the stream, so
+                    # a single sample taken after a fixed delay is a race the
+                    # vehicle loses whenever the machine is loaded.  These
+                    # budgets are simulated seconds, and the deadline which
+                    # actually matters is wall clock - at Rover's speedup of
+                    # 30 the original three seconds were a tenth of a second
+                    # of real time - so scale the acquiring case by the
+                    # speedup to give it two seconds of real time.  The case
+                    # which must *not* acquire keeps a fixed window, because
+                    # there the window is the evidence.
+                    timeout = 2 * self.speedup if expected else 3
                     tstart = self.get_sim_time()
-                    while self.get_sim_time_cached() - tstart < 3:
+                    have = None
+                    while self.get_sim_time_cached() - tstart < timeout:
                         peer.mav.global_position_int_send(
                             0, position.lat, position.lon, position.alt, position.relative_alt, 0, 0, 0, 0)
                         self.delay_sim_time(0.1, reason="update follow estimate")
-                    message = self.mav.recv_match(
-                        type='NAMED_VALUE_FLOAT', condition='NAMED_VALUE_FLOAT.name == "FOLL_HAVE"',
-                        blocking=True, timeout=5)
-                    if message is None or int(message.value) != expected:
-                        raise NotAchievedException("Follow mishandled unsigned source %u" % source)
+                        # blocking, because delay_sim_time() above waits on
+                        # SYSTEM_TIME and recv_match discards everything it
+                        # does not match on the way - a non-blocking poll here
+                        # sees nothing at all
+                        message = self.mav.recv_match(
+                            type='NAMED_VALUE_FLOAT', condition='NAMED_VALUE_FLOAT.name == "FOLL_HAVE"',
+                            blocking=True, timeout=1)
+                        if message is None:
+                            continue
+                        have = int(message.value)
+                        if expected and have == 1:
+                            break
+                        if not expected and have != 0:
+                            break
+                    if have != expected:
+                        raise NotAchievedException("Follow mishandled unsigned source %u (FOLL_HAVE=%s)" %
+                                                   (source, have))
 
                 self.set_rc(1, 1500)
                 # Exercise a range crossing INT32_MAX and the disabled-upper-bound
@@ -7061,11 +7102,27 @@ return update()
                     for source, accepted in cases:
                         peer.mav.srcSystem = source
                         peer.mav.rc_channels_override_send(current_sysid, 1, 1600, *([65535] * 7))
-                        self.delay_sim_time(0.5, reason="process RC override")
-                        self.assert_rc_channel_value(1, 1600 if accepted else 1500)
                         if accepted:
+                            # RC_OVERRIDE_TIME is -1, so an accepted override
+                            # stays applied: wait for it rather than sampling
+                            # once after a fixed delay, which is a race a
+                            # loaded machine loses.  The timeout is simulated
+                            # seconds while the thing being waited for - a
+                            # packet arriving and being acted on - takes wall
+                            # clock, so scale it: self.speedup simulated
+                            # seconds is one second of real time.  The release
+                            # needs the same bound - its default of two
+                            # simulated seconds is a tenth of a second of wall
+                            # clock on a loaded host, spent while the releasing
+                            # packet is still in flight.
+                            self.wait_rc_channel_value(1, 1600, timeout=self.speedup)
                             peer.mav.rc_channels_override_send(current_sysid, 1, 0, *([65535] * 7))
-                            self.wait_rc_channel_value(1, 1500)
+                            self.wait_rc_channel_value(1, 1500, timeout=self.speedup)
+                        else:
+                            # here the delay is the evidence: the override must
+                            # still not have been taken once it could have been
+                            self.delay_sim_time(0.5, reason="prove the override is ignored")
+                            self.assert_rc_channel_value(1, 1500)
             finally:
                 if peer is not None:
                     peer.close()
@@ -7124,10 +7181,20 @@ return update()
                     source_component=7,
                 )
                 mav2.mav.param_request_read_send(sysid, 1, b"MAV_SYSID", -1)
-                m = mav2.recv_match(type='PARAM_VALUE', blocking=True, timeout=10)
+                # PARAM_VALUE is also how the vehicle announces a parameter it
+                # has changed itself, to every active channel: when the GPS
+                # gets its fix AP_Mission writes home into command 0 and saves
+                # MIS_TOTAL, whose broadcast arrives here too.  Match our own
+                # reply, as MAVLinkHeaderTargets above does, rather than taking
+                # the first PARAM_VALUE on the link - a loaded machine puts the
+                # fix inside this window and the test then failed with
+                # "bad PARAM_VALUE ... MIS_TOTAL".
+                m = mav2.recv_match(type='PARAM_VALUE',
+                                    condition='PARAM_VALUE.param_id == "MAV_SYSID"',
+                                    blocking=True, timeout=10)
                 if m is None:
                     raise NotAchievedException("no PARAM_VALUE for 32 bit source system")
-                if m.param_id != "MAV_SYSID" or int(m.param_value) != sysid:
+                if int(m.param_value) != sysid:
                     raise NotAchievedException("bad PARAM_VALUE %s" % str(m))
                 mav2.close()
 

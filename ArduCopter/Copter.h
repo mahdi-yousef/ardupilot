@@ -37,7 +37,6 @@
 #include <AP_Logger/AP_Logger.h>            // ArduPilot Mega Flash Memory Library
 #include <AP_Math/AP_Math.h>                // ArduPilot Mega Vector/Matrix math Library
 #include <AP_AccelCal/AP_AccelCal.h>        // interface and maths for accelerometer calibration
-#include <AP_InertialSensor/AP_InertialSensor.h>                // ArduPilot Mega Inertial Sensor (accel & gyro) Library
 #include <AP_AHRS/AP_AHRS.h>                                    // AHRS (Attitude Heading Reference System) interface library for ArduPilot
 #include <AP_Mission/AP_Mission.h>                              // Mission command library
 #include <AP_Mission/AP_Mission_ChangeDetector.h>               // Mission command change detection library
@@ -376,7 +375,11 @@ private:
         bool using_interlock;                // 18 aux switch motor interlock function is in use
         bool land_repo_active;               // 19 true if the pilot is overriding the landing position
         bool motor_interlock_switch;         // 20 true if pilot is requesting motor interlock enable
+#if ARMING_DELAY_MS > 0
         bool in_arming_delay;                // 21 true while we are armed but waiting to spin motors
+#else
+        bool unused_in_arming_delay;         // 21
+#endif
         bool initialised_params;             // 22 true when the all parameters have been initialised. we cannot send parameters to the GCS until this is done
         bool unused_compass_init_location;   // 23
         bool unused2_aux_switch_rc_override_allowed; // 24
@@ -641,8 +644,10 @@ private:
                                                       (int8_t)FailsafeAction::TERMINATE,
                                                       (int8_t)FailsafeAction::LAND,
                                                       (int8_t)FailsafeAction::RTL,
+                                                      (int8_t)FailsafeAction::AUTO_DO_LAND_START,
                                                       (int8_t)FailsafeAction::SMARTRTL_LAND,
                                                       (int8_t)FailsafeAction::SMARTRTL,
+                                                      (int8_t)FailsafeAction::BRAKE_LAND,
                                                       (int8_t)FailsafeAction::NONE,
                                                       -1 // the priority list must end with a sentinel of -1
                                                      };

@@ -337,6 +337,7 @@ bool AP_DDS_Client::update_topic(sensor_msgs_msg_NavSatFix& msg, const uint8_t i
         return true;
     case AP_GPS_FixType::FIX_2D:
     case AP_GPS_FixType::FIX_3D:
+    case AP_GPS_FixType::PPP:
         msg.status.status = 0; // STATUS_FIX
         break;
     case AP_GPS_FixType::DGPS:
@@ -1334,7 +1335,7 @@ void AP_DDS_Client::main_loop(void)
         }
         // If using UDP, check if the network is active before proceeding
         // not applicable for SITL, which doesn't use AP_Networking
-#if AP_DDS_UDP_ENABLED && !AP_NETWORKING_BACKEND_SITL
+#if AP_DDS_UDP_ENABLED && !AP_NETWORKING_BACKEND_SITL && (CONFIG_HAL_BOARD != HAL_BOARD_LINUX)
         if (!is_using_serial) {
             const auto &network = AP::network();
             if (network.get_ip_active() == 0) {
